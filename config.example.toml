@@ -1,0 +1,55 @@
+# Saved as %APPDATA%\RimfallClip\config.toml (+ local data in %LOCALAPPDATA%).
+# Appearance: genuine system Desktop Acrylic when available.
+appearance_mode = "liquid" # liquid, frosted, dark, light
+accent_color = "amber" # amber, blue, mint, violet
+animations_enabled = true
+performance_mode = false
+follow_windows_appearance = false
+# Dark tint percentage (45-90); Windows controls the native backdrop blur itself.
+glass_tint = 60
+reduce_motion = false
+hotkey = "Alt+F10"
+start_buffer_on_launch = false
+# Empty = %LOCALAPPDATA%\RimfallClip\clips; use an absolute path to override.
+# clips_dir = 'D:\Clips'
+
+[recorder]
+# Automatic verified first-run media provisioning; optional custom absolute Windows paths may be single-quoted.
+ffmpeg_path = 'ffmpeg.exe'
+ffprobe_path = 'ffprobe.exe'
+encoder = "auto" # auto: prefer compatible hardware; software fallback if necessary
+system_audio = true # Windows WASAPI loopback
+system_audio_all_outputs = true # capture all supported active playback endpoints; false follows default or selected output
+system_audio_volume = 1.0
+mic_volume = 1.0
+separate_audio_tracks = true # when system audio and mic both active
+# system_audio_device = 'endpoint ID'; explicit output always wins; disable all_outputs to follow default with no ID
+capture_backend = "auto" # try GPU desktop duplication, then eligible GDI fallback
+output_index = 0 # DXGI display index
+fps = 60
+segment_seconds = 2
+video_bitrate_kbps = 14000
+offset_x = 0
+offset_y = 0
+# Keep width/height unset for the whole default capture surface. For one screen:
+# width = 1920
+# height = 1080
+# DirectShow capture endpoints as listed by FFmpeg (-list_devices true):
+# desktop_audio_device = 'Stereo Mix (Realtek(R) Audio)'
+# mic_device = 'Microphone (USB Audio Device)'
+
+[drive]
+# Upload requires opt-in. A shared parent folder may already grant others access.
+auto_upload = false
+auto_copy = false
+anyone_with_link = false # legacy compatibility only; RustyClip never changes sharing permissions
+folder_id = "" # My Drive folder ID, exact https://drive.google.com/drive/folders/... URL, or "root"
+folder_name = ""
+scope = "drive.file" # legacy full Drive settings are narrowed; only authorized folders are accessible
+organize_by_game = false # optional game subfolders; stored clip metadata is used
+organize_by_date = false # YYYY-MM subfolders of the selected destination
+# client_id = '...apps.googleusercontent.com'
+# client_secret = '...' # Prefer RIMFALL_DRIVE_CLIENT_SECRET or imported desktop credentials.
+# desktop_credentials = 'C:\Users\you\Downloads\client_secret_....json'
+
+

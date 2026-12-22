@@ -1,0 +1,914 @@
+use crate::buffer::RecorderOptions;
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub hotkey: String,
+    pub clips_dir: Option<PathBuf>,
+    pub start_buffer_on_launch: bool,
+    pub start_with_windows: bool,
+    pub close_to_tray: bool,
+    pub appearance_mode: String,
+    pub accent_color: String,
+    pub animations_enabled: bool,
+    pub performance_mode: bool,
+    pub follow_windows_appearance: bool,
+    pub glass_tint: u8,
+    pub reduce_motion: bool,
+    pub mute_desktop: bool,
+    pub mute_mic: bool,
+    pub recorder: RecorderOptions,
+    pub drive: DriveOptions,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            hotkey: "Alt+F10".into(),
+            clips_dir: None,
+            start_buffer_on_launch: false,
+            start_with_windows: false,
+            close_to_tray: true,
+            appearance_mode: "liquid".into(),
+            accent_color: "amber".into(),
+            animations_enabled: true,
+            performance_mode: false,
+            follow_windows_appearance: false,
+            glass_tint: 60,
+            reduce_motion: false,
+            mute_desktop: false,
+            mute_mic: false,
+            recorder: RecorderOptions::default(),
+            drive: DriveOptions::default(),
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DriveOptions {
+    pub auto_upload: bool,
+    pub auto_copy: bool,
+    pub anyone_with_link: bool,
+    #[serde(alias = "drive_folder_id")]
+    pub folder_id: String,
+    pub folder_name: String,
+    pub folder_owner_session: Option<uuid::Uuid>,
+    pub scope: String,
+    pub organize_by_date: bool,
+    pub organize_by_game: bool,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub desktop_credentials: Option<PathBuf>,
+}
+impl Default for DriveOptions {
+    fn default() -> Self {
+        Self {
+            auto_upload: false,
+            auto_copy: false,
+            anyone_with_link: false,
+            folder_id: String::new(),
+            folder_name: String::new(),
+            folder_owner_session: None,
+            scope: "drive.file".into(),
+            organize_by_date: false,
+            organize_by_game: false,
+            client_id: None,
+            client_secret: None,
+            desktop_credentials: None,
+        }
+    }
+}
+/// Serialize app-owned config read/modify/write transactions across both the tray
+/// and independent picker process. Never call a locked operation from one.
+struct ConfigLock(windows_sys::Win32::Foundation::HANDLE);
+impl ConfigLock {
+    fn acquire() -> Result<Self> {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0},
+            System::Threading::{CreateMutexW, WaitForSingleObject},
+        };
+        let name = instance_name("Local\\RimfallClip.ConfigWrite.v1")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error()).context("create config write lock");
+        }
+        let wait = unsafe { WaitForSingleObject(handle, 5000) };
+        if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+            Ok(Self(handle))
+        } else {
+            unsafe {
+                CloseHandle(handle);
+            }
+            bail!("settings are busy or the config write lock is unavailable; try again")
+        }
+    }
+}
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::ReleaseMutex};
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreferredDriveFolder {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone)]
+pub struct Paths {
+    pub config: PathBuf,
+    pub local: PathBuf,
+}
+impl Paths {
+    /// A remembered destination preference is not an authorized upload route.
+    /// Keep it separately from config so prior installed versions stay compatible.
+    pub fn preferred_drive_folder(&self) -> Option<PreferredDriveFolder> {
+        let file = self.local.join("preferred-drive-folder.json");
+        let metadata = fs::symlink_metadata(&file).ok()?;
+        if !metadata.file_type().is_file() || metadata.len() > 4096 {
+            return None;
+        }
+        let data = fs::read(&file).ok()?;
+        if data.len() > 4096 {
+            return None;
+        }
+        let mut preferred: PreferredDriveFolder = serde_json::from_slice(&data).ok()?;
+        let id = crate::drive_folders::parse_folder_id(&preferred.id).ok()?;
+        if id != preferred.id {
+            return None;
+        }
+        preferred.name = preferred
+            .name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(120)
+            .collect();
+        if preferred.name.is_empty() {
+            preferred.name = "Preferred Drive folder".into();
+        }
+        Some(preferred)
+    }
+    pub fn discover() -> Result<Self> {
+        if let Some(home) = env::var_os("RIMFALL_CLIP_HOME") {
+            let home = PathBuf::from(home);
+            if !home.is_absolute() {
+                bail!("RIMFALL_CLIP_HOME must be absolute")
+            }
+            return Ok(Self {
+                config: home.join("config.toml"),
+                local: home,
+            });
+        }
+        // A normal launch uses the exact Windows-known profile folders.
+        // On unsupported local storage, the old environment paths are a
+        // local-only fallback; cloud/IPC independently deny insecure profiles.
+        let fallback = |key| -> Result<PathBuf> {
+            env::var_os(key)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .ok_or_else(|| anyhow!("Windows did not provide {key}"))
+        };
+        let local = crate::ui_ipc::known_local_appdata().or_else(|_| fallback("LOCALAPPDATA"))?;
+        let roaming = crate::ui_ipc::known_roaming_appdata().or_else(|_| fallback("APPDATA"))?;
+        Ok(Self {
+            config: roaming.join("RimfallClip").join("config.toml"),
+            local: local.join("RimfallClip"),
+        })
+    }
+    pub fn clips(&self, config: &Config) -> PathBuf {
+        config
+            .clips_dir
+            .clone()
+            .unwrap_or_else(|| self.local.join("clips"))
+    }
+    pub fn auth(&self, creds: &Credentials) -> PathBuf {
+        self.local
+            .join("oauth")
+            .join(&creds.profile)
+            .join("token.json")
+    }
+    pub fn load_or_create(&self) -> Result<Config> {
+        let _lock = ConfigLock::acquire()?;
+        self.load_or_create_unlocked()
+    }
+    fn load_or_create_unlocked(&self) -> Result<Config> {
+        if !self.config.exists() {
+            atomic_write(&self.config, include_bytes!("../config.example.toml"))?
+        }
+        self.load()
+    }
+    /// Recover only from malformed/invalid configuration, never from failed IO.
+    /// The original bytes remain in a uniquely named private-profile backup.
+    pub fn load_for_startup(&self) -> Result<(Config, bool)> {
+        let _lock = ConfigLock::acquire()?;
+        if !self.config.exists() {
+            return Ok((self.load_or_create_unlocked()?, false));
+        }
+        let bytes = fs::read(&self.config).context("could not read config.toml")?;
+        match self.parse_config(&bytes) {
+            Ok(cfg) => Ok((cfg, false)),
+            Err(_) => {
+                let backup = self
+                    .config
+                    .with_extension(format!("invalid-{}.toml", uuid::Uuid::new_v4()));
+                atomic_write(&backup, &bytes)?;
+                let mut cfg = Config {
+                    start_buffer_on_launch: false,
+                    ..Config::default()
+                };
+                cfg.validate(self)?;
+                let safe = toml::to_string_pretty(&cfg)?;
+                atomic_write(&self.config, safe.as_bytes())?;
+                crate::dependency_setup::resolve_options(&mut cfg.recorder)?;
+                Ok((cfg, true))
+            }
+        }
+    }
+    fn parse_config(&self, bytes: &[u8]) -> Result<Config> {
+        let bytes = std::str::from_utf8(bytes).context("config.toml must contain UTF-8")?;
+        let mut cfg: Config = toml::from_str(bytes.trim_start_matches('\u{feff}'))
+            .map_err(|e| anyhow!("invalid config.toml at {:?}", e.span()))?;
+        cfg.drive.anyone_with_link = false;
+        cfg.validate(self)?;
+        crate::dependency_setup::resolve_options(&mut cfg.recorder)?;
+        Ok(cfg)
+    }
+    pub fn load(&self) -> Result<Config> {
+        let bytes = fs::read(&self.config).context("could not read config.toml")?;
+        self.parse_config(&bytes)
+    }
+    pub fn save_ui_settings(&self, next: &Config) -> Result<()> {
+        let _lock = ConfigLock::acquire()?;
+        let old = fs::read_to_string(&self.config)?;
+        let mut d = old
+            .trim_start_matches('\u{feff}')
+            .parse::<toml_edit::DocumentMut>()?;
+        use toml_edit::{value, Item, Table};
+        d["hotkey"] = value(next.hotkey.clone());
+        d["start_with_windows"] = value(next.start_with_windows);
+        d["close_to_tray"] = value(next.close_to_tray);
+        d["appearance_mode"] = value(next.appearance_mode.clone());
+        d["accent_color"] = value(next.accent_color.clone());
+        d["animations_enabled"] = value(next.animations_enabled);
+        d["performance_mode"] = value(next.performance_mode);
+        d["follow_windows_appearance"] = value(next.follow_windows_appearance);
+        d["glass_tint"] = value(i64::from(next.glass_tint));
+        d["reduce_motion"] = value(next.reduce_motion);
+        d["mute_desktop"] = value(next.mute_desktop);
+        d["mute_mic"] = value(next.mute_mic);
+        if d.get("recorder").is_none() {
+            d["recorder"] = Item::Table(Table::new())
+        }
+        let r = d["recorder"]
+            .as_table_mut()
+            .context("[recorder] must be a table")?;
+        r["buffer_seconds"] = value(i64::from(next.recorder.buffer_seconds));
+        r["fps"] = value(i64::from(next.recorder.fps));
+        r["segment_seconds"] = value(i64::from(next.recorder.segment_seconds));
+        r["encoder"] = value(next.recorder.encoder.clone());
+        r["video_bitrate_kbps"] = value(i64::from(next.recorder.video_bitrate_kbps));
+        r["system_audio"] = value(next.recorder.system_audio);
+        r["system_audio_all_outputs"] = value(next.recorder.system_audio_all_outputs);
+        r["system_audio_volume"] = value(f64::from(next.recorder.system_audio_volume));
+        r["mic_volume"] = value(f64::from(next.recorder.mic_volume));
+        r["separate_audio_tracks"] = value(next.recorder.separate_audio_tracks);
+        fn maybe(t: &mut Table, k: &str, v: Option<Item>) {
+            if let Some(v) = v {
+                t[k] = v;
+            } else {
+                t.remove(k);
+            }
+        }
+        maybe(r, "width", next.recorder.width.map(|v| value(i64::from(v))));
+        maybe(
+            r,
+            "height",
+            next.recorder.height.map(|v| value(i64::from(v))),
+        );
+        maybe(
+            r,
+            "desktop_audio_device",
+            next.recorder.desktop_audio_device.clone().map(value),
+        );
+        maybe(r, "mic_device", next.recorder.mic_device.clone().map(value));
+        maybe(
+            r,
+            "system_audio_device",
+            next.recorder.system_audio_device.clone().map(value),
+        );
+        if d.get("drive").is_none() {
+            d["drive"] = Item::Table(Table::new())
+        }
+        let drive = d["drive"]
+            .as_table_mut()
+            .context("[drive] must be a table")?;
+        drive["auto_upload"] = value(next.drive.auto_upload);
+        drive["auto_copy"] = value(next.drive.auto_copy);
+        drive["anyone_with_link"] = value(next.drive.anyone_with_link);
+        drive["organize_by_date"] = value(next.drive.organize_by_date);
+        drive["organize_by_game"] = value(next.drive.organize_by_game);
+        atomic_write(&self.config, d.to_string().as_bytes())
+    }
+    pub fn import_oauth_desktop(&self, source: &Path) -> Result<()> {
+        developer_oauth_import_allowed()?;
+        let bytes = fs::read(source).context("could not read the selected OAuth Desktop JSON")?;
+        if bytes.len() > 128 * 1024 {
+            bail!("OAuth JSON is unexpectedly large")
+        }
+        let picked: DesktopCredentials = serde_json::from_slice(&bytes).map_err(|_| {
+            anyhow!("Choose a Desktop app OAuth JSON, not a Web client or service account.")
+        })?;
+        let id = picked.installed.client_id.trim();
+        if !id.ends_with(".apps.googleusercontent.com")
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+            || id.len() > 200
+        {
+            bail!("The selected file does not have a valid Google Desktop OAuth client ID.")
+        }
+        let _lock = ConfigLock::acquire()?;
+        let _ = self.load()?;
+        let old = fs::read_to_string(&self.config)?;
+        let mut d = old
+            .trim_start_matches('\u{feff}')
+            .parse::<toml_edit::DocumentMut>()?;
+        let dest = self.local.join("oauth").join("desktop-client.json");
+        atomic_write(&dest, &bytes)?;
+        if d.get("drive").is_none() {
+            d["drive"] = toml_edit::Item::Table(toml_edit::Table::new());
+        }
+        let drive = d["drive"]
+            .as_table_mut()
+            .context("[drive] must be a table")?;
+        drive.remove("client_id");
+        drive.remove("client_secret");
+        drive["desktop_credentials"] = toml_edit::value(dest.to_string_lossy().to_string());
+        atomic_write(&self.config, d.to_string().as_bytes())
+    }
+    pub fn clear_drive_route(&self) -> Result<()> {
+        let _lock = ConfigLock::acquire()?;
+        let old = fs::read_to_string(&self.config)?;
+        let mut doc = old
+            .trim_start_matches('\u{feff}')
+            .parse::<toml_edit::DocumentMut>()?;
+        if doc.get("drive").is_none() {
+            doc["drive"] = toml_edit::Item::Table(toml_edit::Table::new());
+        }
+        let table = doc["drive"]
+            .as_table_mut()
+            .context("[drive] must be a table")?;
+        table.remove("drive_folder_id");
+        table["folder_id"] = toml_edit::value("");
+        table["folder_name"] = toml_edit::value("");
+        table.remove("folder_owner_session");
+        table["auto_upload"] = toml_edit::value(false);
+        table["anyone_with_link"] = toml_edit::value(false);
+        atomic_write(&self.config, doc.to_string().as_bytes())
+    }
+
+    pub fn save_destination(&self, id: &str, name: &str, owner_session: uuid::Uuid) -> Result<()> {
+        let _lock = ConfigLock::acquire()?;
+        let _ = self.load()?;
+        let old = fs::read_to_string(&self.config)?;
+        let mut doc = old
+            .trim_start_matches('\u{feff}')
+            .parse::<toml_edit::DocumentMut>()?;
+        if doc.get("drive").is_none() {
+            doc["drive"] = toml_edit::Item::Table(toml_edit::Table::new())
+        }
+        let table = doc["drive"]
+            .as_table_mut()
+            .context("[drive] must be a table")?;
+        table.remove("drive_folder_id");
+        table["folder_id"] = toml_edit::value(id);
+        table["folder_name"] = toml_edit::value(name);
+        table["folder_owner_session"] = toml_edit::value(owner_session.to_string());
+        atomic_write(&self.config, doc.to_string().as_bytes())
+    }
+}
+impl Config {
+    pub fn ui_settings(&self) -> crate::ui_model::SettingsData {
+        crate::ui_model::SettingsData {
+            hotkey: self.hotkey.clone(),
+            buffer_seconds: self.recorder.buffer_seconds,
+            width: self.recorder.width,
+            height: self.recorder.height,
+            fps: self.recorder.fps,
+            encoder: self.recorder.encoder.clone(),
+            bitrate_kbps: self.recorder.video_bitrate_kbps,
+            desktop_audio: self.recorder.desktop_audio_device.clone(),
+            system_audio: self.recorder.system_audio,
+            system_audio_all_outputs: self.recorder.system_audio_all_outputs,
+            system_audio_device: self.recorder.system_audio_device.clone(),
+            system_audio_volume: self.recorder.system_audio_volume,
+            mic_volume: self.recorder.mic_volume,
+            separate_audio_tracks: self.recorder.separate_audio_tracks,
+            mic: self.recorder.mic_device.clone(),
+            mute_desktop: self.mute_desktop,
+            mute_mic: self.mute_mic,
+            auto_upload: self.drive.auto_upload,
+            auto_copy: self.drive.auto_copy,
+            anyone_with_link: self.drive.anyone_with_link,
+            organize_by_date: self.drive.organize_by_date,
+            organize_by_game: self.drive.organize_by_game,
+            start_with_windows: self.start_with_windows,
+            close_to_tray: self.close_to_tray,
+            appearance_mode: self.appearance_mode.clone(),
+            accent_color: self.accent_color.clone(),
+            animations_enabled: self.animations_enabled,
+            performance_mode: self.performance_mode,
+            follow_windows_appearance: self.follow_windows_appearance,
+            glass_tint: self.glass_tint,
+            reduce_motion: self.reduce_motion,
+        }
+    }
+    pub fn with_ui(&self, x: crate::ui_model::SettingsData, paths: &Paths) -> Result<Self> {
+        let mut next = self.clone();
+        next.hotkey = x.hotkey.trim().to_owned();
+        if self.recorder.buffer_seconds != x.buffer_seconds
+            && x.buffer_seconds % next.recorder.segment_seconds != 0
+        {
+            // The UI's even-length choices use 2s segments when a manually chosen 3s/5s setting is incompatible.
+            next.recorder.segment_seconds = 2;
+        }
+        next.recorder.buffer_seconds = x.buffer_seconds;
+        next.recorder.width = x.width;
+        next.recorder.height = x.height;
+        next.recorder.fps = x.fps;
+        next.recorder.encoder = x.encoder;
+        next.recorder.video_bitrate_kbps = x.bitrate_kbps;
+        next.recorder.desktop_audio_device = x.desktop_audio;
+        next.recorder.system_audio = x.system_audio;
+        next.recorder.system_audio_all_outputs = x.system_audio_all_outputs;
+        next.recorder.system_audio_device = x.system_audio_device;
+        next.recorder.system_audio_volume = x.system_audio_volume;
+        next.recorder.mic_volume = x.mic_volume;
+        next.recorder.separate_audio_tracks = x.separate_audio_tracks;
+        next.recorder.mic_device = x.mic;
+        next.mute_desktop = x.mute_desktop;
+        next.mute_mic = x.mute_mic;
+        next.drive.auto_upload = x.auto_upload;
+        next.drive.auto_copy = x.auto_copy;
+        next.drive.anyone_with_link = false;
+        next.drive.organize_by_date = x.organize_by_date;
+        next.drive.organize_by_game = x.organize_by_game;
+        next.start_with_windows = x.start_with_windows;
+        next.close_to_tray = x.close_to_tray;
+        next.appearance_mode = x.appearance_mode;
+        next.accent_color = x.accent_color;
+        next.animations_enabled = x.animations_enabled;
+        next.performance_mode = x.performance_mode;
+        next.follow_windows_appearance = x.follow_windows_appearance;
+        next.glass_tint = x.glass_tint;
+        next.reduce_motion = x.reduce_motion;
+        next.validate(paths)?;
+        Ok(next)
+    }
+    pub fn validate(&self, paths: &Paths) -> Result<()> {
+        if !matches!(
+            self.appearance_mode.as_str(),
+            "liquid" | "frosted" | "dark" | "light"
+        ) || !matches!(
+            self.accent_color.as_str(),
+            "amber" | "blue" | "mint" | "violet"
+        ) {
+            bail!("Invalid appearance mode or accent color")
+        }
+        if !self.recorder.system_audio_volume.is_finite()
+            || !(0.0..=2.0).contains(&self.recorder.system_audio_volume)
+            || !self.recorder.mic_volume.is_finite()
+            || !(0.0..=2.0).contains(&self.recorder.mic_volume)
+        {
+            bail!("Audio volumes must be between 0 and 200 percent");
+        }
+        if !(45..=90).contains(&self.glass_tint) {
+            bail!("glass_tint must be between 45 and 90")
+        }
+        use std::str::FromStr;
+        global_hotkey::hotkey::HotKey::from_str(&self.hotkey)
+            .map_err(|_| anyhow!("invalid hotkey; try Alt+F10 or F8"))?;
+        let clips = paths.clips(self);
+        if !clips.is_absolute() {
+            bail!("clips_dir must be an absolute path")
+        }
+        if ["buffer", "oauth", "queue"]
+            .iter()
+            .any(|p| clips.starts_with(paths.local.join(p)))
+        {
+            bail!("clips_dir must not be in the buffer, OAuth or queue directories")
+        }
+        if !matches!(self.recorder.segment_seconds, 2 | 3 | 5)
+            || !(15..=120).contains(&self.recorder.fps)
+        {
+            bail!("segment_seconds must be 2, 3 or 5; fps must be between 15 and 120")
+        }
+        if !self.drive.folder_id.trim().is_empty() {
+            self.drive.destination()?;
+        }
+        self.recorder.validate()?;
+        self.drive.scope_name()?;
+        Ok(())
+    }
+}
+pub struct Credentials {
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub scope: String,
+    pub profile: String,
+}
+#[derive(Deserialize)]
+struct DesktopCredentials {
+    installed: InstalledClient,
+}
+#[derive(Deserialize)]
+struct InstalledClient {
+    client_id: String,
+    client_secret: Option<String>,
+}
+
+fn valid_client_id(id: &str) -> bool {
+    id.ends_with(".apps.googleusercontent.com")
+        && id.len() <= 200
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+}
+
+/// Desktop OAuth clients are public-client configuration, not confidential backend secrets.
+/// A release must have both configured values. A partial/malformed pair fails closed rather
+/// than silently using an unrelated developer client from an existing local profile.
+fn publisher_client_from_values(
+    id: Option<&str>,
+    secret: Option<&str>,
+) -> Result<Option<InstalledClient>> {
+    let id = id.map(str::trim).filter(|s| !s.is_empty());
+    let secret = secret.map(str::trim).filter(|s| !s.is_empty());
+    match (id, secret) {
+        (None, None) => Ok(None),
+        (Some(id), Some(secret)) if valid_client_id(id) => Ok(Some(InstalledClient {
+            client_id: id.to_owned(),
+            client_secret: Some(secret.to_owned()),
+        })),
+        _ => bail!("The publisher Google Desktop OAuth configuration is incomplete or invalid. Use a corrected release."),
+    }
+}
+
+fn publisher_client() -> Result<Option<InstalledClient>> {
+    publisher_client_from_values(
+        option_env!("RUSTYCLIP_GOOGLE_CLIENT_ID"),
+        option_env!("RUSTYCLIP_GOOGLE_CLIENT_SECRET"),
+    )
+}
+
+/// True only when this executable was built with a complete distribution-owned Desktop client.
+pub fn production_client_ready() -> bool {
+    matches!(publisher_client(), Ok(Some(_)))
+}
+
+fn ensure_developer_client_allowed(publisher: Option<InstalledClient>) -> Result<()> {
+    anyhow::ensure!(
+        publisher.is_none(),
+        "Developer OAuth JSON is unavailable in a publisher-configured release."
+    );
+    Ok(())
+}
+
+pub fn developer_oauth_import_allowed() -> Result<()> {
+    ensure_developer_client_allowed(publisher_client()?)
+}
+
+impl DriveOptions {
+    pub fn destination(&self) -> Result<String> {
+        crate::drive_folders::parse_folder_id(self.folder_id.trim())
+    }
+    /// A selected destination belongs to the grant that verified it. Never
+    /// combine cached settings from one account with a newly authenticated token.
+    pub fn destination_for_session(&self, session: uuid::Uuid) -> Result<String> {
+        anyhow::ensure!(
+            self.folder_owner_session == Some(session),
+            "Choose a Google Drive destination for the current sign-in before uploading."
+        );
+        self.destination()
+    }
+
+    pub fn scope_name(&self) -> Result<&str> {
+        match self
+            .scope
+            .trim()
+            .strip_prefix("https://www.googleapis.com/auth/")
+            .unwrap_or(self.scope.trim())
+        {
+            // Older configurations are narrowed, never used to request full Drive access.
+            "drive" | "drive.file" => Ok("drive.file"),
+            _ => bail!("RustyClip uses only the drive.file scope"),
+        }
+    }
+    pub fn credentials(&self) -> Result<Credentials> {
+        self.credentials_with_publisher(publisher_client()?)
+    }
+
+    fn credentials_with_publisher(
+        &self,
+        publisher: Option<InstalledClient>,
+    ) -> Result<Credentials> {
+        // Public distribution always uses the publisher's configured Desktop client.
+        // Older local JSON files and grants are preserved for rollback, but not read or used
+        // by a configured release. Queue/profile and session checks separate the old grant.
+        let client = match publisher {
+            Some(client) => client,
+            None => {
+                let path = self.desktop_credentials.as_ref().context(
+                    "RustyClip was built without public Google Desktop OAuth credentials; use a configured release or explicitly import a development Desktop JSON",
+                )?;
+                let bytes =
+                    fs::read(path).context("can't read the Desktop OAuth credentials file")?;
+                let parsed: DesktopCredentials = serde_json::from_slice(&bytes)
+                    .map_err(|_| anyhow!("OAuth JSON must be a downloaded Desktop app client"))?;
+                parsed.installed
+            }
+        };
+        let client_id = client.client_id.trim().to_owned();
+        if !valid_client_id(&client_id) {
+            bail!("invalid Google Desktop OAuth client ID")
+        }
+        let client_secret = client.client_secret.filter(|s| !s.trim().is_empty());
+        let scope = self.scope_name()?.to_owned();
+        let profile = format!("{scope}-{client_id}");
+        Ok(Credentials {
+            client_id,
+            client_secret,
+            scope,
+            profile,
+        })
+    }
+    pub fn label(&self) -> String {
+        if !self.folder_name.trim().is_empty() {
+            return self.folder_name.trim().to_owned();
+        }
+        match self.folder_id.trim() {
+            "" => "Not selected".into(),
+            "root" => "My Drive".into(),
+            _ => "Configured folder".into(),
+        }
+    }
+}
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().context("missing parent directory")?;
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file_mut().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Keep developer/preview profiles from opening or quitting the real clip tray.
+pub fn instance_name(base: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    match std::env::var_os("RIMFALL_CLIP_HOME") {
+        Some(value) => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            value.hash(&mut h);
+            format!("{base}.{:016x}", h.finish())
+        }
+        None => base.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_ui_and_destination_updates_preserve_both() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().into(),
+        };
+        let mut cfg = paths.load_or_create()?;
+        cfg.hotkey = "F8".into();
+        let other = paths.clone();
+        let first = std::thread::spawn(move || other.save_ui_settings(&cfg));
+        let session = uuid::Uuid::new_v4();
+        paths.save_destination("root", "My Drive", session)?;
+        first
+            .join()
+            .map_err(|_| anyhow!("settings test worker panicked"))??;
+        let final_cfg = paths.load()?;
+        assert_eq!(final_cfg.hotkey, "F8");
+        assert_eq!(final_cfg.drive.folder_id, "root");
+        assert_eq!(final_cfg.drive.folder_owner_session, Some(session));
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_profiles_opt_out_of_capture_and_auto_clipboard() -> Result<()> {
+        assert!(!Config::default().start_buffer_on_launch);
+        assert!(!DriveOptions::default().auto_copy);
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().into(),
+        };
+        let cfg = paths.load_or_create()?;
+        assert!(!cfg.start_buffer_on_launch);
+        assert!(!cfg.drive.auto_copy);
+        assert!(!cfg.drive.auto_upload);
+        assert!(cfg.recorder.ffmpeg_path.is_absolute());
+        assert!(cfg.recorder.ffprobe_path.is_absolute());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_config_is_preserved_and_recovers_paused() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().into(),
+        };
+        let invalid = b"invalid = [";
+        fs::write(&paths.config, invalid)?;
+        assert!(paths.load().is_err());
+        let (cfg, recovered) = paths.load_for_startup()?;
+        assert!(recovered);
+        assert!(!cfg.start_buffer_on_launch);
+        assert!(!cfg.drive.auto_upload);
+        assert!(!cfg.drive.anyone_with_link);
+        assert!(!paths.load_for_startup()?.1);
+        let backups = fs::read_dir(temp.path())?
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("config.invalid-")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(backups[0].path())?, invalid);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod public_drive_tests {
+    use super::*;
+
+    #[test]
+    fn preferred_folder_is_local_intent_not_an_authorized_route() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().to_path_buf(),
+        };
+        assert!(paths.preferred_drive_folder().is_none());
+        fs::write(
+            paths.local.join("preferred-drive-folder.json"),
+            br#"{"id":"preferred-folder-id","name":"Local preference"}"#,
+        )?;
+        let pref = paths
+            .preferred_drive_folder()
+            .context("missing preference")?;
+        assert_eq!(pref.id, "preferred-folder-id");
+        assert_eq!(pref.name, "Local preference");
+        let cfg = Config::default();
+        assert!(cfg
+            .drive
+            .destination_for_session(uuid::Uuid::new_v4())
+            .is_err());
+        assert!(!cfg.drive.auto_upload);
+        fs::write(
+            paths.local.join("preferred-drive-folder.json"),
+            br#"{"id":"https://untrusted.invalid/path","name":"Invalid"}"#,
+        )?;
+        assert!(paths.preferred_drive_folder().is_none());
+        Ok(())
+    }
+    #[test]
+    fn publisher_client_pair_must_be_complete_and_valid() -> Result<()> {
+        const ID: &str = "fixture-publisher.apps.googleusercontent.com";
+        const SECRET: &str = "fixture-value-not-a-real-credential";
+        assert!(publisher_client_from_values(None, None)?.is_none());
+        assert!(publisher_client_from_values(Some(""), Some(" "))?.is_none());
+        assert!(publisher_client_from_values(Some(ID), None).is_err());
+        assert!(publisher_client_from_values(None, Some(SECRET)).is_err());
+        assert!(publisher_client_from_values(Some("invalid.example"), Some(SECRET)).is_err());
+        assert!(publisher_client_from_values(
+            Some("bad/path.apps.googleusercontent.com"),
+            Some(SECRET)
+        )
+        .is_err());
+        let publisher = publisher_client_from_values(Some(ID), Some(SECRET))?;
+        assert!(ensure_developer_client_allowed(publisher).is_err());
+        assert!(ensure_developer_client_allowed(None).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn publisher_client_bypasses_legacy_json_without_removing_it() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("legacy-client.json");
+        let publisher = || {
+            publisher_client_from_values(
+                Some("fixture-publisher.apps.googleusercontent.com"),
+                Some("fixture-value-not-a-real-credential"),
+            )
+        };
+        let mut drive = DriveOptions::default();
+        drive.desktop_credentials = Some(path.clone());
+        // Missing/broken developer JSON cannot block a publisher-configured release.
+        assert!(drive.credentials_with_publisher(None).is_err());
+        let expected = "fixture-publisher.apps.googleusercontent.com";
+        assert_eq!(
+            drive.credentials_with_publisher(publisher()?)?.client_id,
+            expected
+        );
+        let legacy = br#"{"installed":{"client_id":"fixture-developer.apps.googleusercontent.com","client_secret":"fixture-dev-not-a-real-credential"}}"#;
+        fs::write(&path, legacy)?;
+        assert_eq!(
+            drive.credentials_with_publisher(None)?.client_id,
+            "fixture-developer.apps.googleusercontent.com"
+        );
+        assert_eq!(
+            drive.credentials_with_publisher(publisher()?)?.client_id,
+            expected
+        );
+        assert_eq!(fs::read(&path)?, legacy);
+        Ok(())
+    }
+    #[test]
+    fn old_route_cannot_be_combined_with_new_grant() -> Result<()> {
+        let old = uuid::Uuid::new_v4();
+        let new = uuid::Uuid::new_v4();
+        let mut drive = DriveOptions::default();
+        drive.folder_id = "root".into();
+        drive.folder_name = "My Drive".into();
+        assert!(drive.destination_for_session(old).is_err());
+        drive.folder_owner_session = Some(old);
+        assert_eq!(drive.destination_for_session(old)?, "root");
+        assert!(drive.destination_for_session(new).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_scope_is_narrowed_without_other_config_loss() -> Result<()> {
+        let mut drive = DriveOptions::default();
+        drive.scope = "drive".into();
+        assert_eq!(drive.scope_name()?, "drive.file");
+        drive.scope = "https://www.googleapis.com/auth/drive".into();
+        assert_eq!(drive.scope_name()?, "drive.file");
+        Ok(())
+    }
+
+    #[test]
+    fn clear_drive_route_preserves_other_settings() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: tmp.path().join("config.toml"),
+            local: tmp.path().to_owned(),
+        };
+        fs::write(
+            &paths.config,
+            r#"hotkey = "Alt+F10"
+[drive]
+folder_id = "root"
+folder_name = "My Drive"
+folder_owner_session = "00000000-0000-0000-0000-000000000001"
+auto_upload = true
+anyone_with_link = true
+organize_by_game = true
+"#,
+        )?;
+        paths.clear_drive_route()?;
+        let data = fs::read_to_string(&paths.config)?.parse::<toml_edit::DocumentMut>()?;
+        assert_eq!(data["hotkey"].as_str(), Some("Alt+F10"));
+        assert_eq!(data["drive"]["folder_id"].as_str(), Some(""));
+        assert_eq!(data["drive"]["folder_name"].as_str(), Some(""));
+        assert!(data["drive"]
+            .as_table()
+            .and_then(|t| t.get("folder_owner_session"))
+            .is_none());
+        assert_eq!(data["drive"]["auto_upload"].as_bool(), Some(false));
+        assert_eq!(data["drive"]["anyone_with_link"].as_bool(), Some(false));
+        assert_eq!(data["drive"]["organize_by_game"].as_bool(), Some(true));
+        Ok(())
+    }
+}

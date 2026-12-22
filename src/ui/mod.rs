@@ -1,0 +1,552 @@
+pub mod clip_viewer;
+pub mod drive_picker;
+pub mod library;
+pub mod settings;
+pub mod sidebar;
+pub mod theme;
+pub mod toasts;
+pub mod uploads;
+
+use crate::ui_ipc;
+use crate::ui_model::{AppEvent, Snapshot, UiCommand};
+use anyhow::{anyhow, Result};
+use eframe::egui::{
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense,
+    Stroke, StrokeKind,
+};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::time::Duration;
+
+use clip_viewer::ClipViewer;
+use drive_picker::DrivePicker;
+use library::LibraryView;
+use settings::SettingsView;
+use sidebar::Route;
+use theme::{
+    Icon, AMBER, AMBER_HOVER, BG, BORDER, CARD, HOVER, LIVE, MUTED, PRIMARY_INK, READY, SIDEBAR,
+    TEXT,
+};
+use toasts::Toasts;
+use uploads::UploadsView;
+
+pub fn run(root: PathBuf, token: String) -> Result<()> {
+    let (tx, rx) = ui_ipc::client(root, token);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("RustyClip")
+        .with_transparent(true)
+        .with_inner_size([1160.0, 765.0])
+        .with_min_inner_size([625.0, 445.0]);
+    if let Ok(img) = image::load_from_memory(include_bytes!("../../assets/rimfall_clip.png")) {
+        let img = img.into_rgba8();
+        let (width, height) = img.dimensions();
+        viewport = viewport.with_icon(egui::IconData {
+            rgba: img.into_raw(),
+            width,
+            height,
+        });
+    }
+    let opts = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "RustyClip",
+        opts,
+        Box::new(move |cc| {
+            theme::install(&cc.egui_ctx);
+            Ok(Box::new(Shell::new(tx, rx)))
+        }),
+    )
+    .map_err(|e| anyhow!("could not open the RustyClip dashboard: {e}"))
+}
+
+struct Shell {
+    tx: Sender<UiCommand>,
+    rx: Receiver<AppEvent>,
+    online: bool,
+    has_state: bool,
+    native_glass: bool,
+    last_glass_request: Option<(bool, bool)>,
+    system_light: bool,
+    system_reduce_motion: bool,
+    last_glass_check: Option<std::time::Instant>,
+    close_sent: bool,
+    close_at: Option<std::time::Instant>,
+    snapshot: Snapshot,
+    route: Route,
+    selected: Option<String>,
+    library: LibraryView,
+    game_art_cache: library::TextureCache,
+    viewer: ClipViewer,
+    uploads: UploadsView,
+    picker: DrivePicker,
+    settings: SettingsView,
+    toasts: Toasts,
+}
+
+impl Shell {
+    fn new(tx: Sender<UiCommand>, rx: Receiver<AppEvent>) -> Self {
+        Self {
+            tx,
+            rx,
+            online: true,
+            has_state: false,
+            native_glass: false,
+            last_glass_request: None,
+            system_light: false,
+            system_reduce_motion: false,
+            last_glass_check: None,
+            close_sent: false,
+            close_at: None,
+            snapshot: Snapshot::default(),
+            route: Route::Library,
+            selected: None,
+            library: LibraryView::default(),
+            game_art_cache: library::TextureCache::default(),
+            viewer: ClipViewer::default(),
+            uploads: UploadsView::default(),
+            picker: DrivePicker::default(),
+            settings: SettingsView::default(),
+            toasts: Toasts::default(),
+        }
+    }
+    fn receive(&mut self, ctx: &egui::Context) {
+        for _ in 0..96 {
+            match self.rx.try_recv() {
+                Ok(AppEvent::State(s)) => {
+                    self.snapshot = s;
+                    self.has_state = true;
+                }
+                Ok(AppEvent::Toast(text)) => self.toasts.push(text),
+                Ok(AppEvent::Activate) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                Ok(e) => {
+                    self.picker.event(&e);
+                    self.settings.event(&e);
+                    if let AppEvent::SettingsSaved(_, text) = e {
+                        self.toasts.push(text);
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    if self.online {
+                        self.toasts.push(
+                            "Recorder connection closed. Reopen RustyClip from the tray.".into(),
+                        );
+                    }
+                    self.online = false;
+                    break;
+                }
+            }
+        }
+    }
+    fn action(&mut self, cmd: UiCommand) {
+        if self.tx.send(cmd).is_err() {
+            self.toasts
+                .push("The recorder is unavailable. Reopen the dashboard from the tray.".into());
+        }
+    }
+
+    fn request_shutdown(&mut self, ctx: &egui::Context) {
+        if !self.close_sent {
+            self.action(UiCommand::Quit);
+            self.close_sent = true;
+            self.close_at = Some(std::time::Instant::now() + Duration::from_millis(350));
+            ctx.request_repaint_after(Duration::from_millis(350));
+        }
+    }
+
+    fn header(&mut self, ctx: &egui::Context, compact: bool) {
+        egui::TopBottomPanel::top("rimfall-toolbar")
+            .exact_height(68.)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::surface(SIDEBAR))
+                    .inner_margin(egui::Margin::symmetric(19, 10)),
+            )
+            .show(ctx, |ui| {
+                ui.set_min_height(45.);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let full = ui.max_rect();
+                    ui.painter().hline(
+                        full.x_range().expand(20.),
+                        full.bottom() + 9.,
+                        Stroke::new(1.0f32, theme::surface(BORDER)),
+                    );
+                    let (mark, _) = ui.allocate_exact_size(vec2(34., 34.), Sense::hover());
+                    ui.painter()
+                        .rect_filled(mark, CornerRadius::same(9), theme::tone(AMBER));
+                    theme::icon(
+                        ui.painter(),
+                        Icon::Mark,
+                        mark.shrink(5.),
+                        theme::tone(PRIMARY_INK),
+                    );
+                    ui.label(
+                        RichText::new("RustyClip")
+                            .size(if compact { 18. } else { 21. })
+                            .strong()
+                            .color(theme::tone(TEXT)),
+                    );
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.menu_button("Actions", |ui| {
+                            if ui.button("Open clips folder").clicked() {
+                                self.action(UiCommand::OpenClips);
+                                ui.close();
+                            }
+                            if ui.button("Open recorder logs").clicked() {
+                                self.action(UiCommand::OpenLogs);
+                                ui.close();
+                            }
+                            if ui.button("Legacy dashboard").clicked() {
+                                self.action(UiCommand::ShowLegacy);
+                                ui.close();
+                            }
+                            if ui.button("Quit RustyClip").clicked() {
+                                self.request_shutdown(ctx);
+                                ui.close();
+                            }
+                        });
+                        let ready = self.has_state
+                            && self.online
+                            && !self.snapshot.paused
+                            && self.snapshot.recording
+                            && self.snapshot.buffered_seconds
+                                >= self.snapshot.buffer_seconds.max(1);
+                        if compact && clip_button(ui, ready, "").clicked() && ready {
+                            self.action(UiCommand::Clip);
+                        }
+                        let pause_label = if self.snapshot.paused {
+                            "Resume"
+                        } else {
+                            "Pause"
+                        };
+                        let label = if compact { "Recorder" } else { pause_label };
+                        if compact {
+                            ui.menu_button(label, |ui| {
+                                state_chip(ui, &self.snapshot, self.online, self.has_state);
+                                if ui
+                                    .add_enabled(
+                                        self.online && self.has_state,
+                                        theme::secondary(pause_label),
+                                    )
+                                    .clicked()
+                                {
+                                    self.action(UiCommand::TogglePause);
+                                    ui.close();
+                                }
+                            });
+                        } else if ui
+                            .add_enabled(
+                                self.online && self.has_state,
+                                theme::secondary(pause_label),
+                            )
+                            .clicked()
+                        {
+                            self.action(UiCommand::TogglePause);
+                        }
+                        if !compact {
+                            state_chip(ui, &self.snapshot, self.online, self.has_state);
+                        }
+                    });
+                });
+            });
+    }
+}
+impl eframe::App for Shell {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Never uncover the ordinary desktop without a successfully applied native backdrop.
+        if self.native_glass {
+            [0., 0., 0., 0.]
+        } else {
+            theme::tone(BG).to_normalized_gamma_f32()
+        }
+    }
+
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.receive(ctx);
+        let settings = &self.snapshot.settings;
+        let refresh_system = self
+            .last_glass_check
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+        if refresh_system {
+            self.system_light = crate::native_backdrop::windows_light_theme();
+            self.system_reduce_motion = crate::native_backdrop::system_reduced_motion();
+        }
+        let light = if settings.follow_windows_appearance {
+            self.system_light
+        } else {
+            settings.appearance_mode == "light"
+        };
+        let frosted = settings.appearance_mode == "frosted";
+        let wanted = !light
+            && !settings.performance_mode
+            && matches!(settings.appearance_mode.as_str(), "liquid" | "frosted");
+        if self.last_glass_request != Some((wanted, light)) || refresh_system {
+            self.native_glass = crate::native_backdrop::apply_theme(frame, wanted, light);
+            self.last_glass_check = Some(std::time::Instant::now());
+            self.last_glass_request = Some((wanted, light));
+        }
+        theme::configure(
+            ctx,
+            theme::Appearance {
+                glass: self.native_glass,
+                frosted,
+                light,
+                accent: theme::Accent::from_id(&settings.accent_color),
+                tint: settings.glass_tint,
+                reduced_motion: settings.reduce_motion
+                    || !settings.animations_enabled
+                    || settings.performance_mode
+                    || self.system_reduce_motion,
+            },
+        );
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.has_state
+            && !self.snapshot.settings.close_to_tray
+            && !self.close_sent
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.request_shutdown(ctx);
+        }
+        if self
+            .close_at
+            .is_some_and(|t| std::time::Instant::now() >= t)
+        {
+            self.close_at = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        let compact = ctx.content_rect().width() < 810.;
+        self.header(ctx, compact);
+        self.game_art_cache.drain(ctx);
+        let art = self
+            .game_art_cache
+            .get(self.snapshot.game_artwork.as_deref(), ctx);
+        let icon = self
+            .game_art_cache
+            .get(self.snapshot.game_icon.as_deref(), ctx);
+        if sidebar::show(
+            ctx,
+            &mut self.route,
+            &self.snapshot.drive_name,
+            self.snapshot.drive_connected,
+            compact,
+            self.has_state
+                && self.online
+                && !self.snapshot.paused
+                && self.snapshot.recording
+                && self.snapshot.buffered_seconds >= self.snapshot.buffer_seconds.max(1),
+            self.snapshot.hotkey.trim(),
+            &self.tx,
+            &self.snapshot,
+            art.as_ref(),
+            icon.as_ref(),
+        ) {
+            self.settings.open_audio();
+        }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::surface(BG))
+                    .inner_margin(egui::Margin::symmetric(if compact { 16 } else { 24 }, 20)),
+            )
+            .show(ctx, |ui| {
+                if !self.online {
+                    ui.colored_label(
+                        theme::tone(LIVE),
+                        "Recorder disconnected. Your local clips are unchanged.",
+                    );
+                    ui.add_space(7.);
+                }
+                if !self.has_state && self.online {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Connecting to the local recorderâ€¦")
+                                .color(theme::tone(MUTED)),
+                        );
+                    });
+                    return;
+                }
+                match self.route {
+                    Route::Library => {
+                        if let Some(id) = self.selected.clone() {
+                            if let Some(clip) = self.snapshot.clips.iter().find(|r| r.id == id) {
+                                if !self.viewer.show(
+                                    ui,
+                                    clip,
+                                    self.snapshot.drive_destination_ready
+                                        && self.snapshot.drive_connected
+                                        && !self.snapshot.drive_auth_busy,
+                                    &self.tx,
+                                ) {
+                                    self.selected = None;
+                                }
+                            } else {
+                                self.selected = None;
+                            }
+                        }
+                        if self.selected.is_none() {
+                            if let Some(id) = self.library.show(ui, &self.snapshot, &self.tx) {
+                                self.selected = Some(id);
+                                self.viewer = ClipViewer::default();
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                    Route::Games => {
+                        if let Some(game) = self.library.show_games(ui, &self.snapshot) {
+                            self.library.set_game_filter(game);
+                            self.selected = None;
+                            self.route = Route::Library;
+                            ctx.request_repaint();
+                        }
+                    }
+                    Route::Uploads => self.uploads.show(ui, &self.snapshot, &self.tx),
+                    Route::Settings => self.settings.show(ui, &self.snapshot, &self.tx),
+                    Route::Drive => self.picker.show(ui, &self.snapshot, &self.tx),
+                }
+            });
+        self.toasts.show(ctx);
+        ctx.request_repaint_after(Duration::from_millis(if !self.online {
+            750
+        } else if self.snapshot.settings.performance_mode {
+            400
+        } else {
+            180
+        }));
+    }
+}
+
+fn state_chip(ui: &mut egui::Ui, snap: &Snapshot, online: bool, has_state: bool) {
+    let (label, color) = if !online {
+        ("OFFLINE".to_owned(), theme::tone(LIVE))
+    } else if !has_state {
+        ("CONNECTING".to_owned(), theme::tone(MUTED))
+    } else if snap.paused {
+        ("PAUSED".to_owned(), theme::tone(MUTED))
+    } else if snap.recording {
+        if snap.buffered_seconds >= snap.buffer_seconds.max(1) {
+            (
+                format!("READY  {}s", snap.buffer_seconds),
+                theme::tone(READY),
+            )
+        } else {
+            (
+                format!("LIVE  {}/{}s", snap.buffered_seconds, snap.buffer_seconds),
+                theme::tone(LIVE),
+            )
+        }
+    } else {
+        ("NOT RECORDING".into(), theme::tone(MUTED))
+    };
+    let width = if label.len() > 12 { 125. } else { 116. };
+    let (r, res) = ui.allocate_exact_size(vec2(width, 28.), Sense::hover());
+    res.on_hover_text(&snap.status);
+    let p = ui.painter();
+    p.rect_filled(r, CornerRadius::same(14), theme::surface(BG));
+    p.rect_stroke(
+        r,
+        CornerRadius::same(14),
+        Stroke::new(1.0f32, theme::surface(BORDER)),
+        StrokeKind::Inside,
+    );
+    p.circle_filled(pos2(r.left() + 13., r.center().y), 3., color);
+    p.text(
+        pos2(r.left() + 23., r.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(11.),
+        theme::tone(TEXT),
+    );
+}
+
+fn clip_button(ui: &mut egui::Ui, ready: bool, shortcut: &str) -> egui::Response {
+    let size = vec2(if shortcut.is_empty() { 106. } else { 185. }, 36.);
+    let (r, res) = ui.allocate_exact_size(
+        size,
+        if ready {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ready, "Clip Now"));
+    let p = ui.painter();
+    let fill = if !ready {
+        theme::surface(CARD)
+    } else {
+        theme::blend(
+            theme::tone(AMBER),
+            theme::tone(AMBER_HOVER),
+            theme::animated(ui, &res),
+        )
+    };
+    let ink = if ready {
+        theme::tone(PRIMARY_INK)
+    } else {
+        theme::tone(MUTED)
+    };
+    p.rect_filled(r, CornerRadius::same(13), fill);
+    if !ready {
+        p.rect_stroke(
+            r,
+            CornerRadius::same(8),
+            Stroke::new(1.0f32, theme::surface(BORDER)),
+            StrokeKind::Inside,
+        );
+    }
+    if res.has_focus() {
+        p.rect_stroke(
+            r.shrink(2.),
+            CornerRadius::same(6),
+            Stroke::new(1.0f32, theme::tone(PRIMARY_INK)),
+            StrokeKind::Inside,
+        );
+    }
+    theme::icon(
+        p,
+        Icon::Mark,
+        Rect::from_center_size(pos2(r.left() + 17., r.center().y), vec2(16., 16.)),
+        ink,
+    );
+    p.text(
+        pos2(r.left() + 30., r.center().y),
+        Align2::LEFT_CENTER,
+        "Clip Now",
+        FontId::proportional(14.),
+        ink,
+    );
+    if !shortcut.is_empty() {
+        let keybox = Rect::from_min_max(
+            pos2(r.right() - 71., r.top() + 7.),
+            pos2(r.right() - 7., r.bottom() - 7.),
+        );
+        p.rect_filled(
+            keybox,
+            CornerRadius::same(5),
+            if ready {
+                Color32::from_black_alpha(20)
+            } else {
+                theme::surface(HOVER)
+            },
+        );
+        let key: String = shortcut.chars().take(11).collect();
+        p.text(
+            keybox.center(),
+            Align2::CENTER_CENTER,
+            key,
+            FontId::proportional(10.5),
+            ink,
+        );
+    }
+    if ready {
+        res.on_hover_text("Save the current rolling replay.")
+    } else {
+        res.on_hover_text("Resume the recorder and let the replay buffer fill first.")
+    }
+}

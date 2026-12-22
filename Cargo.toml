@@ -1,0 +1,49 @@
+[package]
+name = "rimfall-clip"
+version = "0.10.0"
+edition = "2021"
+publish = false
+description = "RustyClip: Windows hardware-adaptive replay buffer and personal Google Drive clip uploader"
+
+[dependencies]
+anyhow = "=1.0.103"
+chrono = { version = "=0.4.42", default-features = false, features = ["clock", "std"] }
+oauth2 = { version = "=5.0.0", default-features = false, features = ["reqwest", "rustls-tls"] }
+open = "=5.3.2"
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls", "json", "stream"] }
+semver = "=1.0.28"
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.157"
+subtle = "=2.6.1"
+sha2 = "=0.10.9"
+tempfile = "=3.23.0"
+tokio = { version = "=1.53.3", features = ["full"] }
+toml = "=0.9.8"
+tracing = "=0.1.43"
+tracing-subscriber = { version = "=0.3.22", features = ["fmt", "env-filter"] }
+url = "=2.5.9"
+uuid = { version = "=1.18.1", features = ["v4", "serde"] }
+xml-rs = "=0.8.29"
+
+toml_edit = "=0.23.7"
+
+eframe = { version = '=0.33.3', default-features = false, features = ['default_fonts','glow','accesskit'] }
+image = { version = '=0.25.9', default-features = false, features = ['png','jpeg'] }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "=0.6.2"
+windows = { version = "=0.61.3", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Performance", "Win32_Media_KernelStreaming", "Win32_UI_Shell_PropertiesSystem", "Win32_Devices_FunctionDiscovery"] }
+arboard = { version = "=3.7.0", default-features = false }
+global-hotkey = "=0.11.0"
+tray-icon = { version = "=0.28.0", default-features = false }
+windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Controls", "Win32_System_Registry", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Console", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
+
+
+
+
+

@@ -1,0 +1,50 @@
+# Build and local distributions
+/target/
+/.cargo-local/
+/dist/
+/release-output/
+/portable-output/
+*.zip
+*.exe
+*.pdb
+*.log
+
+# User profile, credentials, recordings and generated caches
+/config.toml
+/.env
+/.env.*
+/Data/
+/App/
+/Tools/
+/clips/
+/buffer/
+/studio/
+/queue/
+/catalog/
+/game_artwork/
+/thumbnails/
+/oauth/
+/auth/
+**/client_secret*.json
+**/desktop-client*.json
+**/credentials.json
+**/token.json
+**/token*.json
+**/token*.bin
+**/*.dpapi
+**/*.mp4
+**/*.mkv
+**/*.ts
+**/*.wav
+**/*.pem
+**/*.pfx
+**/*.key
+# Keep the example configuration versioned
+!/config.example.toml
+# Per-user executable mappings can contain private installation paths.
+**/game-mappings.json
+**/preferred-drive-folder.json
+
+/target-sanitized/
+__pycache__/
+*.pyc

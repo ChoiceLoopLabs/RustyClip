@@ -1,0 +1,11 @@
+# Security policy
+
+## Reporting vulnerabilities
+
+For private beta reports, contact the project mailbox at choiceloop22@gmail.com. Before publication the maintainer must enable private vulnerability reporting on the GitHub repository and confirm the contact channel. Once available, use the repository''s Security tab to report a vulnerability privately. Do not post tokens, client JSON, logs containing private paths, recordings, or reproducible exploitation steps in public issues. Redact personal paths, account names, Drive IDs and URLs. Include the RustyClip version and a minimal safe reproduction.
+
+## Credential handling
+
+Only Google OAuth through the system browser is supported; RustyClip does not ask for your Google password. Tokens and new serialized upload jobs are local and Windows DPAPI-protected for the current Windows user. Cloud access is refused for portable/shared/non-private profiles; dashboard IPC uses protected per-user storage. Legacy plaintext queue files are never automatically resumed. Fresh profiles start paused with automatic upload and automatic clipboard copying disabled. Developer-provided Desktop OAuth client IDs/secrets are public installed-app credentials and cannot be protected by distributing an executable. Never reuse a web-app/confidential client secret as a desktop client credential. Never publish user authorization tokens, API keys, imported JSON, config.toml, upload queues, recordings or private logs.
+
+If an account or token is suspected compromised, disable uploads, revoke RustyClip access at https://myaccount.google.com/permissions and review file share settings separately. Removing an app''s authorization does not remove existing shared links or cloud files. When removing a local profile, preserve any recordings you want to keep first. Do not run binaries whose checksum does not match the release artifact. Built-in first-run media setup retrieves the pinned vendor archive over HTTPS, verifies exact length and SHA-256, extracts fixed allowlisted files, and rechecks file digests and private ACLs. The app does not search arbitrary PATH binaries automatically.
