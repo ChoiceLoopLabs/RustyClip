@@ -20,6 +20,7 @@ const DEFAULT_BUFFER_SECONDS: u32 = 30;
 const DURATION_SHORT_TOLERANCE: f64 = 0.30;
 const DURATION_LONG_TOLERANCE: f64 = 0.25;
 const PLAYLIST: &str = "rolling.m3u8";
+const MAX_PLAYLIST_BYTES: u64 = 128 * 1024;
 // Reject major gaps/missing track edges, not ordinary frame rate jitter or AAC
 // rounding at 2-5s rolling segment boundaries.
 const MAX_VIDEO_PACKET_GAP: f64 = 0.50;
@@ -365,17 +366,8 @@ fn segment_index(name: &str, suffix: &str) -> Option<u64> {
 }
 fn read_progress(path: &Path) -> (Option<u64>, Option<(u64, u64)>) {
     let finalized = (|| {
-        let mut bytes = Vec::new();
-        File::open(path.join(PLAYLIST))
-            .ok()?
-            .take(128 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() > 128 * 1024 {
-            return None;
-        }
-        let text = std::str::from_utf8(&bytes).ok()?;
-        let list = parse_playlist(text).ok()?;
+        let text = read_playlist(path).ok()?;
+        let list = parse_playlist(&text).ok()?;
         segment_index(&list.last()?.filename, ".ts")
     })();
     let mut pending = None;
@@ -455,6 +447,21 @@ impl Drop for Capture {
 struct Segment {
     filename: String,
     duration: f64,
+}
+
+/// Frozen replay segments and capture-time settings. No live recorder state is
+/// borrowed, and the snapshot is safe to export after pause/reload.
+pub struct PreparedReplay {
+    opts: RecorderOptions,
+    clips_dir: PathBuf,
+    frozen: TempDir,
+    chosen: Vec<Segment>,
+}
+
+impl PreparedReplay {
+    pub fn export(self) -> Result<PathBuf> {
+        export_snapshot(&self.opts, &self.clips_dir, &self.frozen, &self.chosen)
+    }
 }
 
 impl FfmpegRecorder {
@@ -1003,7 +1010,7 @@ impl FfmpegRecorder {
         let needed = (self.opts.buffer_seconds / self.opts.segment_seconds) as usize;
         let mut best: f64 = 0.0;
         for session in self.capture.iter() {
-            if let Ok(text) = fs::read_to_string(session.dir.path().join(PLAYLIST)) {
+            if let Ok(text) = read_playlist(session.dir.path()) {
                 if let Ok(segments) = parse_playlist(&text) {
                     let seconds: f64 = segments.iter().rev().take(needed).map(|s| s.duration).sum();
                     best = best.max(seconds);
@@ -1017,6 +1024,29 @@ impl FfmpegRecorder {
         }
         best.floor()
             .clamp(0.0, f64::from(self.opts.buffer_seconds - 1)) as u32
+    }
+
+    /// Freeze the current generation quickly on the recorder thread. Expensive
+    /// muxing, full decode, publication and upload enqueue belong to the export worker.
+    pub fn prepare_clip(&mut self) -> Result<PreparedReplay> {
+        let _ = self.health_check()?;
+        ensure!(
+            free_disk_bytes(&self.clips_dir)?
+                >= self
+                    .opts
+                    .estimated_ring_bytes()
+                    .saturating_add(DISK_RESERVE_BYTES),
+            "insufficient free disk space for replay export"
+        );
+        let (frozen, chosen, encoder) = self.available_snapshot()?;
+        let mut opts = self.opts.clone();
+        opts.encoder = encoder;
+        Ok(PreparedReplay {
+            opts,
+            clips_dir: self.clips_dir.clone(),
+            frozen,
+            chosen,
+        })
     }
 
     fn available_snapshot(&self) -> Result<(TempDir, Vec<Segment>, String)> {
@@ -1102,19 +1132,7 @@ impl ClipRecorder for FfmpegRecorder {
     }
 
     fn clip(&mut self) -> Result<PathBuf> {
-        let _ = self.health_check()?;
-        ensure!(
-            free_disk_bytes(&self.clips_dir)?
-                >= self
-                    .opts
-                    .estimated_ring_bytes()
-                    .saturating_add(DISK_RESERVE_BYTES),
-            "insufficient free disk space for replay export"
-        );
-        let (frozen, chosen, encoder) = self.available_snapshot()?;
-        let mut effective = self.opts.clone();
-        effective.encoder = encoder;
-        export_snapshot(&effective, &self.clips_dir, &frozen, &chosen)
+        self.prepare_clip()?.export()
     }
 
     fn is_running(&mut self) -> bool {
@@ -1126,6 +1144,20 @@ impl ClipRecorder for FfmpegRecorder {
             }
         }
     }
+}
+
+// FFmpeg atomically replaces the small rolling playlist. Never allocate in
+// proportion to an unexpected file size, including in the dashboard status path.
+fn read_playlist(session: &Path) -> Result<String> {
+    let mut bytes = Vec::new();
+    File::open(session.join(PLAYLIST))?
+        .take(MAX_PLAYLIST_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_PLAYLIST_BYTES,
+        "rolling playlist exceeds size limit"
+    );
+    Ok(String::from_utf8(bytes)?)
 }
 
 /// Read only filenames produced by our private session, never playlist URLs or paths.
@@ -1187,7 +1219,7 @@ fn snapshot(
     seg_seconds: u32,
     buffer_seconds: u32,
 ) -> Result<(TempDir, Vec<Segment>)> {
-    let list = fs::read_to_string(session.join(PLAYLIST))?;
+    let list = read_playlist(session)?;
     let data = parse_playlist(&list)?;
     let needed = (buffer_seconds / seg_seconds) as usize;
     let available: f64 = data.iter().rev().take(needed).map(|s| s.duration).sum();
@@ -1786,6 +1818,22 @@ fn free_disk_bytes(_: &Path) -> Result<u64> {
     bail!("free space check unsupported on this platform")
 }
 
+// HLS can retire a segment or rename its .tmp file after read_dir yielded it.
+// That normal race must not stop recording; other I/O and non-file errors still
+// fail closed, and the next periodic scan accounts for newly finalized files.
+fn rolling_entry_len(path: &Path) -> Result<u64> {
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        metadata.file_type().is_file(),
+        "unexpected rolling buffer entry"
+    );
+    Ok(metadata.len())
+}
+
 fn check_rolling_disk(path: &Path, cap_mib: u64) -> Result<()> {
     ensure!(
         free_disk_bytes(path)? >= DISK_RESERVE_BYTES,
@@ -1794,12 +1842,8 @@ fn check_rolling_disk(path: &Path, cap_mib: u64) -> Result<()> {
     let mut total = 0u64;
     for (i, entry) in fs::read_dir(path)?.enumerate() {
         ensure!(i < 1024, "unexpected rolling buffer entry count");
-        let metadata = entry?.path().symlink_metadata()?;
-        ensure!(
-            metadata.file_type().is_file(),
-            "unexpected rolling buffer entry"
-        );
-        total = total.saturating_add(metadata.len());
+        let entry = entry?;
+        total = total.saturating_add(rolling_entry_len(&entry.path())?);
         ensure!(total <= cap_mib * MIB, "rolling buffer disk cap reached");
     }
     Ok(())
@@ -3252,6 +3296,33 @@ mod tests {
         assert!(parse_playlist(&good.replace("seg_000000004.ts", "../seg_000000004.ts")).is_err());
         assert!(parse_playlist(&good.replace("seg_000000004.ts", "seg_000000020.ts")).is_err());
         assert!(parse_playlist(&format!("{good}#EXTINF:2.0,\n")).is_err());
+    }
+
+    #[test]
+    fn rolling_disk_guard_tolerates_segment_retirement_but_not_directories() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let segment = root.path().join("seg_000000001.ts.tmp");
+        fs::write(&segment, [0u8; 42])?;
+        assert_eq!(rolling_entry_len(&segment)?, 42);
+        fs::rename(&segment, root.path().join("seg_000000001.ts"))?;
+        assert_eq!(rolling_entry_len(&segment)?, 0);
+        assert!(rolling_entry_len(root.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rolling_playlist_reader_is_bounded_for_snapshot_and_status() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join(PLAYLIST), fake_segments(15))?;
+        assert_eq!(parse_playlist(&read_playlist(root.path())?)?.len(), 15);
+        fs::write(
+            root.path().join(PLAYLIST),
+            vec![b'#'; MAX_PLAYLIST_BYTES as usize + 1],
+        )?;
+        assert!(read_playlist(root.path()).is_err());
+        assert!(snapshot(root.path(), root.path(), 2, 30).is_err());
+        assert_eq!(read_progress(root.path()).0, None);
+        Ok(())
     }
 
     #[test]

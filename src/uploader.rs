@@ -26,7 +26,7 @@ const AUTH: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN: &str = "https://oauth2.googleapis.com/token";
 const CHUNK: u64 = 8 * 1024 * 1024;
 const MAX_ATTEMPTS: u32 = 6;
-const FILE_FIELDS: &str = "id,parents,trashed,size,webViewLink";
+const FILE_FIELDS: &str = "id,parents,trashed,size,webViewLink,sha256Checksum,mimeType";
 static TOKEN_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Clone)]
@@ -90,9 +90,11 @@ struct DriveFile {
     #[serde(default)]
     parents: Vec<String>,
     #[serde(default)]
-    trashed: bool,
+    trashed: Option<bool>,
     size: Option<String>,
     web_view_link: Option<String>,
+    sha256_checksum: Option<String>,
+    mime_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -779,8 +781,12 @@ impl DriveClient {
         let mut last_issue = UploadIssue::Offline;
         let mut need_probe = state.session_url.is_some();
         let mut next = 0;
+        // Retry budgets reset only when acknowledged bytes advance within the
+        // current session. A separate cap bounds expired-session restart loops.
+        let mut high_water = 0;
+        let mut restarts = 0;
         loop {
-            if attempt >= MAX_ATTEMPTS {
+            if attempt >= MAX_ATTEMPTS || restarts >= MAX_ATTEMPTS {
                 return Err(last_issue.into());
             }
             let session = if let Some(session) = &state.session_url {
@@ -840,6 +846,7 @@ impl DriveClient {
                 state.session_url = Some(session.to_string());
                 checkpoint(state)?;
                 next = 0;
+                high_water = 0;
                 need_probe = false;
                 session
             };
@@ -898,11 +905,8 @@ impl DriveClient {
                         .and_then(|h| h.to_str().ok()),
                     len,
                 )?;
-                if offset <= next && !need_probe {
-                    backoff(attempt, retry_after(&response)).await;
-                    attempt += 1;
-                } else if offset > next {
-                    attempt = 0;
+                if account_resume_progress(&mut high_water, &mut attempt, offset, len, need_probe) {
+                    backoff(attempt.saturating_sub(1), retry_after(&response)).await;
                 }
                 next = offset;
                 if state.bytes_done != offset {
@@ -910,11 +914,6 @@ impl DriveClient {
                     checkpoint(state)?;
                 }
                 need_probe = false;
-                // 308 claiming all bytes without final metadata must not spin.
-                if offset == len {
-                    backoff(attempt, retry_after(&response)).await;
-                    attempt += 1;
-                }
             } else if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
                 if let Some(remote) = self.file(&id).await? {
                     verify_remote(&remote, &id, &parent, len)?;
@@ -928,6 +927,7 @@ impl DriveClient {
                 state.bytes_done = 0;
                 checkpoint(state)?;
                 attempt += 1;
+                restarts += 1;
             } else if retryable(status) {
                 last_issue = classify_drive_reason(status, &[]).unwrap_or(UploadIssue::Offline);
                 need_probe = true;
@@ -954,6 +954,26 @@ impl DriveClient {
         }
     }
 
+    /// Re-read provider metadata after upload. Size and a pre-generated ID alone
+    /// are not sufficient evidence to remove the only local media copy.
+    pub async fn verify_uploaded_sha256(
+        &self,
+        id: &str,
+        folder: &str,
+        len: u64,
+        expected: &str,
+    ) -> Result<String> {
+        let parent = self.resolved_parent(folder).await?;
+        let file = self
+            .file(id)
+            .await?
+            .ok_or(UploadIssue::VerificationPending)?;
+        verify_remote_sha256(&file, id, &parent, len, expected)
+            .map_err(|_| UploadIssue::VerificationPending)?;
+        file.web_view_link
+            .ok_or(UploadIssue::VerificationPending.into())
+    }
+
     /// Read the existing view link, without creating or changing any permission.
     pub async fn link_for(&self, id: &str) -> Result<String> {
         ensure!(valid_id(id), "Invalid Google Drive file ID.");
@@ -961,7 +981,10 @@ impl DriveClient {
             .file(id)
             .await?
             .context("Uploaded Drive clip not found")?;
-        ensure!(!file.trashed, "The uploaded Drive clip is in the trash.");
+        ensure!(
+            !file.trashed.unwrap_or(false),
+            "The uploaded Drive clip is in the trash."
+        );
         let link = file
             .web_view_link
             .context("Google Drive has not returned a view link yet")?;
@@ -1088,10 +1111,33 @@ pub(crate) fn checked(response: Response, action: &str) -> Result<Response> {
 fn verify_remote(file: &DriveFile, id: &str, parent: &str, len: u64) -> Result<()> {
     ensure!(
         file.id == id
-            && !file.trashed
+            && !file.trashed.unwrap_or(false)
             && file.parents.iter().any(|p| p == parent)
             && file.size.as_deref().and_then(|s| s.parse::<u64>().ok()) == Some(len),
         "Drive file did not match the queued clip, byte length or destination folder."
+    );
+    Ok(())
+}
+
+fn verify_remote_sha256(
+    file: &DriveFile,
+    id: &str,
+    parent: &str,
+    len: u64,
+    expected: &str,
+) -> Result<()> {
+    verify_remote(file, id, parent, len)?;
+    ensure!(
+        expected.len() == 64
+            && expected.bytes().all(|b| b.is_ascii_hexdigit())
+            && file.trashed == Some(false)
+            && file.parents.len() == 1
+            && file.mime_type.as_deref() == Some("video/mp4")
+            && file
+                .sha256_checksum
+                .as_deref()
+                .is_some_and(|hash| hash.eq_ignore_ascii_case(expected)),
+        "Drive did not confirm the MP4 SHA-256 checksum; staging kept."
     );
     Ok(())
 }
@@ -1117,6 +1163,29 @@ fn validate_session(s: &str) -> Result<Url> {
     Ok(url)
 }
 
+/// Account for a 308 response. Regressions/oscillations must not reset the retry
+/// budget; a terminal 308 is never evidence of a finished upload.
+fn account_resume_progress(
+    high_water: &mut u64,
+    attempt: &mut u32,
+    offset: u64,
+    len: u64,
+    probing: bool,
+) -> bool {
+    if offset == len {
+        *attempt += 1;
+        return true;
+    }
+    if offset > *high_water {
+        *high_water = offset;
+        *attempt = 0;
+    } else if !probing {
+        *attempt += 1;
+        return true;
+    }
+    false
+}
+
 fn range_offset(range: Option<&str>, len: u64) -> Result<u64> {
     let Some(range) = range else {
         return Ok(0);
@@ -1140,6 +1209,7 @@ pub(crate) enum UploadIssue {
     Permission,
     Offline,
     LocalChanged,
+    VerificationPending,
 }
 impl std::fmt::Display for UploadIssue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1149,6 +1219,7 @@ impl std::fmt::Display for UploadIssue {
             Self::Permission => "Google Drive denied upload access. Check account and folder permissions; the clip is still local.",
             Self::Offline => "Google Drive is temporarily unreachable or did not complete the request. The clip remains queued locally.",
             Self::LocalChanged => "The queued local clip changed. Further upload stopped; review any remote copy and restore the original before retrying.",
+            Self::VerificationPending => "Google Drive has not verified the exact uploaded file yet. Temporary video retained; verification will retry.",
         })
     }
 }
@@ -1444,6 +1515,36 @@ mod protect {
 }
 
 #[cfg(test)]
+mod drive_only_verification_tests {
+    use super::*;
+    #[test]
+    fn only_exact_provider_hash_and_file_identity_authorize_cleanup() {
+        let expected = "a".repeat(64);
+        let mut file: DriveFile = serde_json::from_value(serde_json::json!({
+            "id": "clip-id", "parents": ["target"], "size": "123", "trashed": false,
+            "mimeType": "video/mp4", "sha256Checksum": expected.clone()
+        }))
+        .unwrap();
+        assert!(verify_remote_sha256(&file, "clip-id", "target", 123, &expected).is_ok());
+        assert!(verify_remote_sha256(&file, "other", "target", 123, &expected).is_err());
+        assert!(verify_remote_sha256(&file, "clip-id", "other", 123, &expected).is_err());
+        assert!(verify_remote_sha256(&file, "clip-id", "target", 124, &expected).is_err());
+        file.trashed = Some(true);
+        assert!(verify_remote_sha256(&file, "clip-id", "target", 123, &expected).is_err());
+        file.trashed = None;
+        assert!(verify_remote_sha256(&file, "clip-id", "target", 123, &expected).is_err());
+        file.trashed = Some(false);
+        file.parents.push("unexpected-parent".into());
+        assert!(verify_remote_sha256(&file, "clip-id", "target", 123, &expected).is_err());
+        file.parents.pop();
+        file.sha256_checksum = None;
+        assert!(verify_remote_sha256(&file, "clip-id", "target", 123, &expected).is_err());
+        file.sha256_checksum = Some("b".repeat(64));
+        assert!(verify_remote_sha256(&file, "clip-id", "target", 123, &expected).is_err());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -1512,6 +1613,53 @@ mod tests {
         assert!(range_offset(Some("bytes=1-20"), 42).is_err());
         assert!(range_offset(Some("bytes=0-60"), 42).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn resume_retry_budget_is_not_reset_by_oscillating_or_terminal_offsets() {
+        let mut high = 0;
+        let mut attempt = 0;
+        assert!(!account_resume_progress(
+            &mut high,
+            &mut attempt,
+            50,
+            100,
+            false
+        ));
+        for (i, offset) in [0, 50, 0, 50, 0, 50].into_iter().enumerate() {
+            assert!(account_resume_progress(
+                &mut high,
+                &mut attempt,
+                offset,
+                100,
+                false
+            ));
+            assert_eq!(attempt, (i + 1) as u32);
+        }
+        assert_eq!(attempt, MAX_ATTEMPTS);
+        assert!(!account_resume_progress(
+            &mut high,
+            &mut attempt,
+            75,
+            100,
+            false
+        ));
+        assert_eq!(attempt, 0);
+        assert!(account_resume_progress(
+            &mut high,
+            &mut attempt,
+            100,
+            100,
+            true
+        ));
+        assert!(account_resume_progress(
+            &mut high,
+            &mut attempt,
+            100,
+            100,
+            true
+        ));
+        assert_eq!(attempt, 2);
     }
 
     #[tokio::test]

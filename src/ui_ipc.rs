@@ -9,8 +9,9 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
-        Mutex,
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -456,6 +457,57 @@ pub(crate) fn private_base(paths: &Paths) -> Result<PathBuf> {
 
 const MAX_PACKET: u64 = 4 * 1024 * 1024;
 const MAX_STATE: u64 = 16 * 1024 * 1024;
+
+// Keep writer and reader on the same bound. Serializing into a limited writer
+// also avoids allocating an arbitrarily large packet from an imported catalog.
+fn encode_state(snap: &Snapshot, limit: usize) -> Option<Vec<u8>> {
+    struct Limited {
+        bytes: Vec<u8>,
+        limit: usize,
+    }
+    impl std::io::Write for Limited {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if data.len() > self.limit.saturating_sub(self.bytes.len()) {
+                return Err(std::io::Error::other(
+                    "Dashboard state exceeds packet limit",
+                ));
+            }
+            self.bytes.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    fn serialize(snap: &Snapshot, limit: usize) -> Option<Vec<u8>> {
+        let mut out = Limited {
+            bytes: Vec::new(),
+            limit,
+        };
+        serde_json::to_writer(&mut out, snap).ok()?;
+        Some(out.bytes)
+    }
+    if let Some(bytes) = serialize(snap, limit) {
+        return Some(bytes);
+    }
+    // Catalog clips are already newest-first. Keep a deterministic prefix of
+    // both collections until the packet fits; the durable records are untouched.
+    let mut reduced = snap.clone();
+    reduced.catalog_truncated = true;
+    while !reduced.clips.is_empty() || !reduced.uploads.is_empty() {
+        reduced.clips.truncate(reduced.clips.len() / 2);
+        reduced.uploads.truncate(reduced.uploads.len() / 2);
+        if let Some(bytes) = serialize(&reduced, limit) {
+            return Some(bytes);
+        }
+    }
+    // A pathological non-catalog field must not masquerade as usable settings.
+    let unavailable = Snapshot {
+        state_error: Some("Dashboard data exceeds its safe size limit. Recorder operations are unavailable here; use the tray.".into()),
+        ..Snapshot::default()
+    };
+    serialize(&unavailable, limit)
+}
 const HEARTBEAT: Duration = Duration::from_secs(5);
 struct Session {
     root: PathBuf,
@@ -470,6 +522,8 @@ pub struct LiveStatus {
     pub seconds: u32,
     pub recording: bool,
     pub paused: bool,
+    // Set by the capture worker only after capture is confirmed stopped.
+    pub capture_quiescent: bool,
     pub status: String,
     pub auth_busy: bool,
     pub auth_can_cancel: bool,
@@ -528,6 +582,8 @@ pub struct Bridge {
     base: Option<PathBuf>,
     session: Mutex<Option<Session>>,
     pub live: Mutex<LiveStatus>,
+    pub(crate) toggle_pending: Arc<AtomicBool>,
+    pub(crate) clip_pending: Arc<AtomicBool>,
 }
 impl Bridge {
     pub fn new(paths: Paths) -> Result<Self> {
@@ -537,13 +593,26 @@ impl Bridge {
             base: private_base(&paths).ok(),
             session: Mutex::new(None),
             live: Mutex::new(LiveStatus::default()),
+            toggle_pending: Arc::new(AtomicBool::new(false)),
+            clip_pending: Arc::new(AtomicBool::new(false)),
         })
     }
-    pub fn begin_auth(&self, cancellable: bool, message: &str) -> bool {
+    pub fn capture_allows_auth(&self) -> bool {
+        self.live.lock().is_ok_and(|live| {
+            live.capture_quiescent
+                && !self.toggle_pending.load(Ordering::Acquire)
+                && !self.clip_pending.load(Ordering::Acquire)
+        })
+    }
+    pub fn begin_auth(&self, cancellable: bool, requires_pause: bool, message: &str) -> bool {
         let Ok(mut live) = self.live.lock() else {
             return false;
         };
-        if live.auth_busy {
+        if live.auth_busy
+            || self.clip_pending.load(Ordering::Acquire)
+            || (requires_pause
+                && (!live.capture_quiescent || self.toggle_pending.load(Ordering::Acquire)))
+        {
             return false;
         }
         live.auth_busy = true;
@@ -653,7 +722,7 @@ impl Bridge {
     pub fn snapshot(&self, snap: &Snapshot) {
         if let Ok(mut g) = self.session.lock() {
             if let Some(s) = g.as_mut() {
-                if let Ok(bytes) = serde_json::to_vec(snap) {
+                if let Some(bytes) = encode_state(snap, MAX_STATE as usize) {
                     if (bytes != s.previous_state || s.last_write.elapsed() >= HEARTBEAT)
                         && atomic_write(&s.root.join("state.json"), &bytes).is_ok()
                     {
@@ -841,6 +910,63 @@ pub fn client(root: PathBuf, token: String) -> (Sender<UiCommand>, Receiver<AppE
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oversized_catalog_is_bounded_and_marked_without_mutating_source() {
+        let mut snap = Snapshot::default();
+        snap.clips = (0..16)
+            .map(|i| crate::ui_model::ClipRow {
+                id: format!("clip-{i}"),
+                title: "x".repeat(1024),
+                ..Default::default()
+            })
+            .collect();
+        let cap = serde_json::to_vec(&Snapshot::default()).unwrap().len() + 4000;
+        let bytes = encode_state(&snap, cap).unwrap();
+        assert!(bytes.len() <= cap);
+        let reduced: Snapshot = serde_json::from_slice(&bytes).unwrap();
+        assert!(reduced.catalog_truncated && reduced.state_error.is_none());
+        assert!(!reduced.clips.is_empty() && reduced.clips.len() < snap.clips.len());
+        assert_eq!(reduced.clips[0].id, "clip-0");
+        assert_eq!(snap.clips.len(), 16);
+    }
+    #[test]
+    fn oversized_noncatalog_state_fails_closed_instead_of_disconnect() {
+        let mut snap = Snapshot::default();
+        let cap = serde_json::to_vec(&snap).unwrap().len() + 512;
+        snap.status = "x".repeat(cap + 1);
+        let bytes = encode_state(&snap, cap).unwrap();
+        let reduced: Snapshot = serde_json::from_slice(&bytes).unwrap();
+        assert!(reduced.state_error.is_some());
+        assert!(!reduced.recording && reduced.paused);
+    }
+    #[test]
+    fn auth_refuses_queued_resume_even_when_tray_says_paused() {
+        let bridge = Bridge {
+            base: None,
+            session: Mutex::new(None),
+            live: Mutex::new(LiveStatus {
+                capture_quiescent: true,
+                paused: true,
+                ..Default::default()
+            }),
+            toggle_pending: Arc::new(AtomicBool::new(false)),
+            clip_pending: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(bridge.capture_allows_auth());
+        bridge.toggle_pending.store(true, Ordering::Release);
+        assert!(!bridge.begin_auth(true, true, "test"));
+        bridge.toggle_pending.store(false, Ordering::Release);
+        bridge.live.lock().unwrap().capture_quiescent = false;
+        assert!(!bridge.begin_auth(true, true, "test"));
+        bridge.live.lock().unwrap().capture_quiescent = true;
+        bridge.clip_pending.store(true, Ordering::Release);
+        assert!(!bridge.capture_allows_auth());
+        assert!(!bridge.begin_auth(true, true, "test"));
+        assert!(!bridge.begin_auth(false, false, "folder fixture"));
+        bridge.clip_pending.store(false, Ordering::Release);
+        assert!(bridge.begin_auth(true, true, "test"));
+        assert!(!bridge.begin_auth(true, true, "test"));
+    }
     #[test]
     fn unsafe_profile_and_private_directory_names_fail_closed() -> Result<()> {
         let tmp = tempfile::tempdir()?;

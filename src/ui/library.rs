@@ -181,7 +181,7 @@ impl LibraryView {
             } else {
                 for clip in recent.into_iter().take(6) {
                     ui.push_id(("home", &clip.id), |ui| {
-                        if clip.local && clip.thumbnail.is_none() && !self.requested.contains_key(&clip.id)
+                        if clip.local && !clip.cloud_staging && clip.thumbnail.is_none() && !self.requested.contains_key(&clip.id)
                             && self.next_request.is_none_or(|due| now >= due) {
                             if tx.send(UiCommand::PrepareThumbnail(clip.id.clone())).is_ok() {
                                 self.requested.insert(clip.id.clone(), now + Duration::from_secs(60));
@@ -488,6 +488,7 @@ impl LibraryView {
                         for clip in clips.iter().skip(row * columns).take(columns) {
                             ui.push_id(&clip.id, |ui| {
                                 if clip.local
+                                    && !clip.cloud_staging
                                     && clip.thumbnail.is_none()
                                     && !self.requested.contains_key(&clip.id)
                                 {
@@ -755,7 +756,15 @@ fn paint_progress(clip: &ClipRow, painter: &egui::Painter, outer: Rect) {
 
 pub(super) fn status_display(clip: &ClipRow) -> (String, Color32) {
     match &clip.status {
-        ClipStatus::Local => ("Local only".into(), theme::tone(MUTED)),
+        ClipStatus::Local => (
+            if clip.cloud_staging {
+                "Staged · retry upload"
+            } else {
+                "Local only"
+            }
+            .into(),
+            theme::tone(MUTED),
+        ),
         ClipStatus::Queued => ("Queued".into(), theme::tone(GOLD)),
         ClipStatus::Uploading => (
             clip.progress.map_or_else(
@@ -765,10 +774,25 @@ pub(super) fn status_display(clip: &ClipRow) -> (String, Color32) {
             theme::tone(GOLD),
         ),
         ClipStatus::Uploaded => (
-            if clip.local { "Uploaded" } else { "Drive only" }.into(),
+            if clip.cloud_staging {
+                "Uploaded · staging kept"
+            } else if clip.local {
+                "Uploaded"
+            } else {
+                "Drive only"
+            }
+            .into(),
             theme::tone(GREEN),
         ),
-        ClipStatus::Failed => ("Upload failed".into(), theme::tone(RED)),
+        ClipStatus::Failed => (
+            if clip.cloud_staging {
+                "Upload failed · staging kept"
+            } else {
+                "Upload failed"
+            }
+            .into(),
+            theme::tone(RED),
+        ),
     }
 }
 
@@ -918,7 +942,18 @@ impl TextureCache {
         let Some((_, incoming)) = self.worker.as_ref() else {
             return;
         };
-        for decoded in incoming.try_iter() {
+        loop {
+            let decoded = match incoming.try_recv() {
+                Ok(decoded) => decoded,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // A terminated decoder must not leave its queued paths stuck
+                    // forever. The next get() can spawn a fresh bounded worker.
+                    self.pending.clear();
+                    self.worker = None;
+                    break;
+                }
+            };
             self.pending.remove(&decoded.path);
             if let Some(image) = decoded.image {
                 let bytes = image.pixels.len().saturating_mul(4);
@@ -1049,6 +1084,19 @@ fn decode_thumbnail(path: &Path) -> Option<egui::ColorImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn decoder_disconnect_releases_pending_paths() {
+        let mut cache = TextureCache::default();
+        let (jobs, _incoming) = mpsc::sync_channel::<DecodeJob>(1);
+        let (results, ready) = mpsc::channel::<Decoded>();
+        drop(results);
+        cache.worker = Some((jobs, ready));
+        cache.pending.insert(PathBuf::from("pending.png"));
+        cache.drain(&egui::Context::default());
+        assert!(cache.pending.is_empty());
+        assert!(cache.worker.is_none());
+    }
+
     #[test]
     fn library_formats_metadata() {
         assert_eq!(duration_label(29_967), "00:30");

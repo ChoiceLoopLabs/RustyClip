@@ -5,6 +5,7 @@ mod audio_devices;
 mod buffer;
 mod catalog;
 mod clip_edit;
+mod clip_sound;
 mod clipboard;
 mod config;
 mod dashboard;
@@ -150,7 +151,7 @@ fn status(up: &mpsc::Sender<Update>, msg: impl Into<String>) {
 }
 
 enum Record {
-    Toggle,
+    Toggle(PendingClip),
     Clip(Box<Config>, PendingClip, game_detection::GameInfo),
     Reload(Box<Config>, oneshot::Sender<Result<()>>),
 }
@@ -178,8 +179,119 @@ fn make_recorder(paths: &Paths, cfg: &Config) -> Result<FfmpegRecorder> {
     if cfg.mute_mic {
         opts.mic_device = None;
     }
-    FfmpegRecorder::new(opts, paths.local.join("buffer"), paths.clips(cfg))
+    let output = if cfg.drive.cloud_only {
+        catalog::staging_dir(paths)
+            .context("Google Drive-only mode requires private capture staging")?
+    } else {
+        paths.clips(cfg)
+    };
+    FfmpegRecorder::new(opts, paths.local.join("buffer"), output)
 }
+/// Single export worker; only a frozen replay crosses the thread boundary.
+#[derive(Default)]
+struct ClipExportWorker(Option<thread::JoinHandle<()>>);
+
+impl ClipExportWorker {
+    fn start(&mut self, work: impl FnOnce() + Send + 'static) -> Result<()> {
+        self.reap_finished();
+        if self.0.is_some() {
+            bail!("A clip is already saving. Try again shortly.");
+        }
+        self.0 = Some(
+            thread::Builder::new()
+                .name("rustyclip-export".into())
+                .spawn(work)?,
+        );
+        Ok(())
+    }
+
+    fn reap_finished(&mut self) {
+        if self.0.as_ref().is_some_and(|job| job.is_finished()) {
+            self.join();
+        }
+    }
+
+    fn join(&mut self) {
+        if let Some(job) = self.0.take() {
+            if job.join().is_err() {
+                tracing::warn!("clip export worker panicked");
+            }
+        }
+    }
+}
+
+fn finish_export(
+    replay: buffer::PreparedReplay,
+    paths: Paths,
+    cfg: Box<Config>,
+    up: mpsc::Sender<Update>,
+    game: game_detection::GameInfo,
+    clip_inspect: tokio::sync::mpsc::Sender<(Config, String)>,
+) {
+    match replay.export() {
+        Ok(path) => {
+            tracing::info!(path=%path.display(),"saved MP4");
+            let audio_mode = if cfg.mute_desktop {
+                "System audio muted"
+            } else if cfg.recorder.system_audio {
+                if cfg.recorder.system_audio_device.is_some() {
+                    "Selected Windows output"
+                } else if cfg.recorder.system_audio_all_outputs {
+                    "All active Windows outputs selected"
+                } else {
+                    "Windows default output selected"
+                }
+            } else if cfg.recorder.desktop_audio_device.is_some() {
+                "Legacy DirectShow input"
+            } else {
+                "No system audio selected"
+            };
+            let annotation = if !cfg.mute_mic && cfg.recorder.mic_device.is_some() {
+                format!("{audio_mode} + microphone selected")
+            } else {
+                audio_mode.to_owned()
+            };
+            let metadata = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("clip filename unavailable")
+                .and_then(|id| catalog::record_game(&paths, id, &game, &annotation));
+            clip_sound::after_success(&metadata, cfg.clip_saved_sound);
+            if let Err(e) = metadata {
+                tracing::warn!(error=%e, "saved clip metadata could not be written");
+                status(
+                    &up,
+                    "Clip saved locally, but game metadata could not be saved. No upload queued.",
+                );
+                return;
+            }
+            // Do not race FFprobe against the exclusive staging hash at enqueue.
+            // Cloud-only inspection is also attempted before provider verification.
+            let inspect_id = path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+            match queue::enqueue(&paths,&cfg,path) {
+                Ok(true) if cfg.drive.cloud_only => status(&up, "Clip staged for Google Drive; removing local media only after SHA-256 verification."),
+                Ok(true)=>status(&up,"Saved clip locally; Drive upload queued."),
+                Ok(false) if cfg.drive.cloud_only => status(&up, "Clip kept in temporary staging. Open the Library to retry uploading."),
+                Ok(false)=>status(&up,"Saved clip locally."),
+                Err(_) if cfg.drive.cloud_only => status(&up, "Drive could not queue this clip. Staging kept; reconnect or retry from the Library."),
+                Err(_)=>status(&up,"Saved locally. Set Drive credentials and destination to queue future clips."),
+            }
+            if !cfg.drive.cloud_only {
+                if let Some(id) = inspect_id {
+                    let _ = clip_inspect.try_send((cfg.as_ref().clone(), id));
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error=%e,"clip did not export");
+            status(
+                &up,
+                "Clip not saved. Let the buffer fill; see local log if it persists.",
+            );
+        }
+    }
+}
+
 fn record_worker(
     paths: Paths,
     mut settings: Config,
@@ -197,14 +309,20 @@ fn record_worker(
         }
     };
     let mut wanted = settings.start_buffer_on_launch;
+    if let Ok(mut live) = studio.live.lock() {
+        live.capture_quiescent = !wanted;
+    }
     let mut wait = Instant::now();
     let mut meter = None;
+    let mut export = ClipExportWorker::default();
     loop {
+        export.reap_finished();
         let running = rec.as_mut().is_some_and(ClipRecorder::is_running);
         if !running && wanted && rec.as_ref().is_some_and(FfmpegRecorder::recovery_exhausted) {
             wanted = false;
-            if let Some(recorder) = rec.as_mut() {
-                let _ = recorder.pause();
+            let stopped = rec.as_mut().is_none_or(|recorder| recorder.pause().is_ok());
+            if let Ok(mut live) = studio.live.lock() {
+                live.capture_quiescent = stopped;
             }
             let _ = up.send(Update::Paused(true));
             status(&up, "Recorder paused after repeated interruptions. Lower resolution or frame rate, then Resume.");
@@ -293,8 +411,10 @@ fn record_worker(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         match cmd {
-            Record::Toggle => {
+            Record::Toggle(_pending) => {
                 wanted = !wanted;
+                // A failed pause is not proof that the capture process stopped.
+                let mut stopped = !wanted;
                 if wanted {
                     if rec.is_none() {
                         rec = make_recorder(&paths, &settings).ok();
@@ -304,74 +424,55 @@ fn record_worker(
                     match r.pause() {
                         Ok(()) => status(&up, "Replay buffer paused."),
                         Err(e) => {
+                            stopped = false;
                             tracing::warn!(error=%e,"pause failed");
                             status(&up, "Pause error. See local log.")
                         }
                     }
                 }
+                if let Ok(mut live) = studio.live.lock() {
+                    live.capture_quiescent = stopped;
+                }
                 let _ = up.send(Update::Paused(!wanted));
             }
-            Record::Clip(cfg, _pending, game) => {
+            Record::Clip(cfg, pending, game) => {
                 if !wanted {
                     status(&up, "Buffer is paused. Resume it first.");
                     continue;
                 }
-                status(&up, "Saving clip locally...");
-                match rec
+                status(
+                    &up,
+                    if cfg.drive.cloud_only {
+                        "Staging clip for Google Drive..."
+                    } else {
+                        "Saving clip locally..."
+                    },
+                );
+                let replay = match rec
                     .as_mut()
                     .context("recorder unavailable")
-                    .and_then(ClipRecorder::clip)
+                    .and_then(FfmpegRecorder::prepare_clip)
                 {
-                    Ok(path) => {
-                        tracing::info!(path=%path.display(),"saved MP4");
-                        let audio_mode = if cfg.mute_desktop {
-                            "System audio muted"
-                        } else if cfg.recorder.system_audio {
-                            if cfg.recorder.system_audio_device.is_some() {
-                                "Selected Windows output"
-                            } else if cfg.recorder.system_audio_all_outputs {
-                                "All active Windows outputs selected"
-                            } else {
-                                "Windows default output selected"
-                            }
-                        } else if cfg.recorder.desktop_audio_device.is_some() {
-                            "Legacy DirectShow input"
-                        } else {
-                            "No system audio selected"
-                        };
-                        let annotation = if !cfg.mute_mic && cfg.recorder.mic_device.is_some() {
-                            format!("{audio_mode} + microphone selected")
-                        } else {
-                            audio_mode.to_owned()
-                        };
-                        let metadata = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .context("clip filename unavailable")
-                            .and_then(|id| catalog::record_game(&paths, id, &game, &annotation));
-                        if let Err(e) = metadata {
-                            tracing::warn!(error=%e, "saved clip metadata could not be written");
-                            status(&up, "Clip saved locally, but game metadata could not be saved. No upload queued.");
-                            continue;
-                        }
-                        // Probe saved clips even when Studio is closed. Bounded queue; local
-                        // saving and upload scheduling never wait for ffprobe or UI.
-                        if let Some(id) = path.file_name().and_then(|n| n.to_str()) {
-                            let _ = clip_inspect.try_send((cfg.as_ref().clone(), id.to_owned()));
-                        }
-                        match queue::enqueue(&paths,&cfg,path) {
-                            Ok(true)=>status(&up,"Saved clip locally; Drive upload queued."),
-                            Ok(false)=>status(&up,"Saved clip locally."),
-                            Err(_)=>status(&up,"Saved locally. Set Drive credentials and destination to queue future clips."),
-                        }
-                    }
+                    Ok(replay) => replay,
                     Err(e) => {
-                        tracing::warn!(error=%e,"clip did not export");
+                        tracing::warn!(error=%e,"clip snapshot failed");
                         status(
                             &up,
                             "Clip not saved. Let the buffer fill; see local log if it persists.",
                         );
+                        continue;
                     }
+                };
+                let paths = paths.clone();
+                let export_up = up.clone();
+                let clip_inspect = clip_inspect.clone();
+                if let Err(e) = export.start(move || {
+                    // Hold admission until publication and enqueue have completed.
+                    let _pending = pending;
+                    finish_export(replay, paths, cfg, export_up, game, clip_inspect);
+                }) {
+                    tracing::warn!(error=%e, "could not start clip exporter");
+                    status(&up, "Clip export worker unavailable. Try again shortly.");
                 }
             }
             Record::Reload(cfg, done) => {
@@ -381,6 +482,7 @@ fn record_worker(
                     (Ok(a), Ok(b)) => {
                         a != b
                             || settings.clips_dir != cfg.clips_dir
+                            || settings.drive.cloud_only != cfg.drive.cloud_only
                             || settings.mute_desktop != cfg.mute_desktop
                             || settings.mute_mic != cfg.mute_mic
                     }
@@ -415,6 +517,8 @@ fn record_worker(
     if let Some(r) = rec.as_mut() {
         let _ = r.pause();
     }
+    // Stop capture first, then let the already-frozen clip finish cleanly.
+    export.join();
 }
 
 async fn game_art_for(cache: PathBuf, game: game_detection::GameInfo) -> Option<PathBuf> {
@@ -575,6 +679,36 @@ fn drive_mode(cfg: &Config, paths: &Paths) -> String {
     }
 }
 
+/// Revalidate the actual Drive authorization and the selected folder when enabling
+/// cloud-only storage (or changing its route). A later outage must not prevent
+/// staging captures or disable the already selected preference silently.
+async fn authorize_cloud_only_change(paths: &Paths, old: &Config, next: &Config) -> Result<()> {
+    if !next.drive.cloud_only
+        || (old.drive.cloud_only
+            && old.drive.folder_id == next.drive.folder_id
+            && old.drive.folder_owner_session == next.drive.folder_owner_session)
+    {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        next.drive.auto_upload,
+        "Google Drive-only requires automatic upload."
+    );
+    let (_, drive) =
+        queue::client(next, paths).context("Connect a private Google Drive account first.")?;
+    let session = drive
+        .session_id()?
+        .context("Connect Google Drive before enabling Drive-only storage.")?;
+    let folder = next.drive.destination_for_session(session)?;
+    let drive = drive.bind_session(session)?;
+    drive
+        .require_non_public_destination(&folder)
+        .await
+        .context("Could not verify the selected Drive destination; existing storage mode kept.")?;
+    catalog::staging_dir(paths)?;
+    Ok(())
+}
+
 async fn reload(
     paths: &Paths,
     tx: &mpsc::SyncSender<Record>,
@@ -583,6 +717,7 @@ async fn reload(
 ) -> Result<()> {
     let next = paths.load()?;
     let old = cfg.borrow().clone();
+    authorize_cloud_only_change(paths, &old, &next).await?;
     let hotkey = next.hotkey != old.hotkey;
     if hotkey {
         check_hotkey(up, &next.hotkey).await?;
@@ -621,9 +756,9 @@ async fn supervise(
     studio: Arc<ui_ipc::Bridge>,
 ) {
     let mut drive_ui: Option<tokio::task::JoinHandle<()>> = None;
-    let clip_pending = Arc::new(AtomicBool::new(false));
+    let clip_pending = studio.clip_pending.clone();
     while let Some(action) = actions.recv().await {
-        let mut current = cfg.borrow().clone();
+        let current = cfg.borrow().clone();
         let result = match action {
             Action::Quit => break,
             Action::ShowStudio => studio.launch().or_else(|e| {
@@ -635,10 +770,29 @@ async fn supervise(
                 let _ = up.send(Update::ShowLegacy);
                 Ok(())
             }
+            Action::ApplyHotkey(requested) => {
+                let requested = requested.trim().to_owned();
+                let result = apply_hotkey(&paths, &cfg, &up, &requested).await;
+                let message = match &result {
+                    Ok(()) => format!("Hotkey active: {requested}"),
+                    Err(error) => error.to_string(),
+                };
+                studio.event(&ui_model::AppEvent::HotkeySaved {
+                    requested,
+                    success: result.is_ok(),
+                    message: message.clone(),
+                });
+                status(&up, message);
+                Ok(())
+            }
             Action::ApplyStudio(next) => {
                 let result = if studio.live.lock().is_ok_and(|l| l.auth_busy) {
                     Err(anyhow!(
                         "Wait for Google Drive setup to finish before saving settings."
+                    ))
+                } else if clip_pending.load(Ordering::Acquire) {
+                    Err(anyhow!(
+                        "Wait until your clip finishes saving before changing settings."
                     ))
                 } else {
                     apply_studio_settings(&paths, &record, &cfg, &up, next).await
@@ -654,7 +808,7 @@ async fn supervise(
                 .context("A clip is already saving. Try again shortly.")
                 .and_then(|pending| {
                     if studio.live.lock().is_ok_and(|l| l.auth_busy) {
-                        current.drive.auto_upload = false;
+                        bail!("Wait for Google Drive setup to finish before saving a clip.");
                     }
                     let game = if current.recorder.capture_window_title.is_some() {
                         game_detection::GameInfo {
@@ -674,14 +828,20 @@ async fn supervise(
                         .map_err(|_| anyhow!("Recorder is busy. Try again shortly."))
                 }),
             Action::TogglePause => {
-                if studio.live.lock().is_ok_and(|l| l.auth_busy && l.paused) {
+                let live = studio.live.lock();
+                if !live.as_ref().is_ok_and(|l| !l.auth_busy) {
                     Err(anyhow!(
-                        "Finish Google Drive setup before resuming the recording buffer."
+                        "Finish Google Drive setup before changing the recording buffer."
                     ))
                 } else {
-                    record
-                        .try_send(Record::Toggle)
-                        .map_err(|_| anyhow!("Recorder is busy. Try again shortly."))
+                    // Reserve while holding the same lock used by begin_auth.
+                    PendingClip::acquire(&studio.toggle_pending)
+                        .context("Pause/resume is already pending.")
+                        .and_then(|pending| {
+                            record
+                                .try_send(Record::Toggle(pending))
+                                .map_err(|_| anyhow!("Recorder is busy. Try again shortly."))
+                        })
                 }
             }
             Action::OpenConfig => Command::new("notepad.exe")
@@ -697,6 +857,9 @@ async fn supervise(
             }
             Action::OpenLastLink => queue::last_link(&paths)
                 .and_then(|link| open::that_detached(link).context("browser could not open")),
+            Action::Reload if clip_pending.load(Ordering::Acquire) => Err(anyhow!(
+                "Wait for the clip to finish saving before reloading configuration."
+            )),
             Action::Reload => match reload(&paths, &record, &cfg, &up).await {
                 Ok(()) => {
                     status(&up, "Config reloaded.");
@@ -730,20 +893,16 @@ async fn supervise(
             | Action::SwitchGoogleAccount
             | Action::DisconnectGoogle
             | Action::CreateRustyClipFolder) => {
-                let switching = matches!(
-                    action,
-                    Action::SwitchGoogleAccount | Action::DisconnectGoogle
-                );
                 let cancellable = !matches!(
                     action,
                     Action::DisconnectGoogle | Action::CreateRustyClipFolder
                 );
-                if !matches!(action, Action::DisconnectGoogle) && !studio.live.lock().is_ok_and(|l| l.paused && !l.recording) {
+                if !matches!(action, Action::DisconnectGoogle) && !studio.capture_allows_auth() {
                     Err(anyhow!("Pause the replay buffer before opening Google Drive setup to keep account information out of recordings."))
-                } else if switching && clip_pending.load(Ordering::Acquire) {
-                    Err(anyhow!("Wait until your clip finishes saving before changing accounts."))
+                } else if clip_pending.load(Ordering::Acquire) {
+                    Err(anyhow!("Wait until your clip finishes saving before changing Google Drive setup."))
                 } else if drive_ui.as_ref().is_some_and(|j| !j.is_finished()) ||
-                    !studio.begin_auth(cancellable, "Connecting securely to Google Drive. Complete any prompts in your default browser.") {
+                    !studio.begin_auth(cancellable, !matches!(action, Action::DisconnectGoogle), "Connecting securely to Google Drive. Complete any prompts in your default browser.") {
                     Err(anyhow!("Google Drive setup is already open."))
                 } else {
                     let p = paths.clone();
@@ -848,8 +1007,8 @@ fn doctor(paths: &Paths, cfg: &Config) -> Result<()> {
     }
     println!("Config OK. Clips folder: {}", paths.clips(cfg).display());
     println!(
-        "Drive auto-upload: {}; anyone-with-link: {}",
-        cfg.drive.auto_upload, cfg.drive.anyone_with_link
+        "Drive auto-upload: {}; anyone-with-link: {}; Drive-only new clips: {}",
+        cfg.drive.auto_upload, cfg.drive.anyone_with_link, cfg.drive.cloud_only
     );
     Ok(())
 }
@@ -897,6 +1056,10 @@ fn run(cli: Option<&str>) -> Result<()> {
             "--test-capture" => {
                 dependency_setup::verify_for_cli(&cfg.recorder)?;
                 let _instance = primary_instance()?;
+                anyhow::ensure!(
+                    !cfg.drive.cloud_only,
+                    "Use an isolated local-first test profile; this command creates a local MP4."
+                );
                 let mut rec = make_recorder(&paths, &cfg)?;
                 rec.start()?;
                 println!(
@@ -1139,6 +1302,31 @@ async fn check_hotkey(up: &mpsc::Sender<Update>, wanted: &str) -> Result<()> {
         .context("hotkey confirmation timed out")?
         .map_err(|msg| anyhow!("Hotkey conflict. Your previous key is still active. {msg}"))
 }
+/// A shortcut update never restarts the recorder or waits on clip export.
+async fn apply_hotkey(
+    paths: &Paths,
+    cfg: &watch::Sender<Config>,
+    up: &mpsc::Sender<Update>,
+    requested: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        requested.len() <= 80 && requested.parse::<global_hotkey::hotkey::HotKey>().is_ok(),
+        "Invalid clip hotkey"
+    );
+    let old = cfg.borrow().hotkey.clone();
+    check_hotkey(up, requested).await?;
+    if let Err(error) = paths.save_hotkey(requested) {
+        return match check_hotkey(up, &old).await {
+            Ok(()) => Err(error.context("Could not save hotkey; previous shortcut restored")),
+            Err(rollback) => Err(anyhow!(
+                "Could not save hotkey or restore the previous shortcut. Check the active hotkey. {error}; {rollback}"
+            )),
+        };
+    }
+    cfg.send_modify(|current| current.hotkey = requested.to_owned());
+    Ok(())
+}
+
 async fn apply_studio_settings(
     paths: &Paths,
     record: &mpsc::SyncSender<Record>,
@@ -1148,6 +1336,7 @@ async fn apply_studio_settings(
 ) -> Result<()> {
     let old = cfg.borrow().clone();
     let next = old.with_ui(ui, paths)?;
+    authorize_cloud_only_change(paths, &old, &next).await?;
     let hotkey = next.hotkey != old.hotkey;
     if hotkey {
         check_hotkey(up, &next.hotkey).await?;
@@ -1201,6 +1390,30 @@ mod architecture_tests {
         drop(admitted);
         assert!(PendingClip::acquire(&gate).is_some());
     }
+    #[test]
+    fn blocked_export_does_not_block_capture_commands_or_admit_second_export() -> Result<()> {
+        let gate = Arc::new(AtomicBool::new(false));
+        let pending = PendingClip::acquire(&gate).unwrap();
+        let mut export = ClipExportWorker::default();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        export.start(move || {
+            let _pending = pending;
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+        })?;
+        entered_rx.recv_timeout(Duration::from_secs(2))?;
+        // Simulate the capture-worker servicing a pause/control message while the
+        // export is still blocked. Polling finished workers must never join early.
+        export.reap_finished();
+        assert!(PendingClip::acquire(&gate).is_none());
+        assert!(export.start(|| {}).is_err());
+        release_tx.send(())?;
+        export.join();
+        assert!(PendingClip::acquire(&gate).is_some());
+        Ok(())
+    }
+
     #[test]
     fn log_rotates_at_boundary() -> Result<()> {
         use std::io::Write;

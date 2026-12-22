@@ -10,6 +10,8 @@ glass_tint = 60
 reduce_motion = false
 hotkey = "Alt+F10"
 start_buffer_on_launch = false
+# A successful saved/staged clip plays a short chime; it can enter later system-audio replays.
+clip_saved_sound = true
 # Empty = %LOCALAPPDATA%\RimfallClip\clips; use an absolute path to override.
 # clips_dir = 'D:\Clips'
 
@@ -49,6 +51,9 @@ offset_y = 0
 [drive]
 # Upload requires opt-in. A shared parent folder may already grant others access.
 auto_upload = false
+# Opt-in for NEW clips only: keep temporary media until Google Drive verifies its contents.
+# Existing local recordings are never migrated or removed by this mode.
+cloud_only = false
 auto_copy = false
 anyone_with_link = false # legacy compatibility only; RustyClip never changes sharing permissions
 folder_id = "" # My Drive folder ID, exact https://drive.google.com/drive/folders/... URL, or "root"

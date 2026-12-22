@@ -191,7 +191,9 @@ async fn children(
     let mut token: Option<String> = None;
     let mut used = HashSet::new();
     let mut output = Vec::new();
-    loop {
+    // Bound pagination just as the destination ACL checker does. A provider
+    // returning endlessly distinct page tokens must not trap the upload worker.
+    for _ in 0..100 {
         let page = fetch_page(client, &query, token.as_deref()).await?;
         output.extend(page.folders);
         if let Some(next) = page.next_page_token {
@@ -204,6 +206,7 @@ async fn children(
             return Ok(output);
         }
     }
+    bail!("Google Drive folder listing exceeds the verification limit.")
 }
 
 pub async fn create_subfolder(

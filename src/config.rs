@@ -3,7 +3,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -13,6 +13,7 @@ pub struct Config {
     pub hotkey: String,
     pub clips_dir: Option<PathBuf>,
     pub start_buffer_on_launch: bool,
+    pub clip_saved_sound: bool,
     pub start_with_windows: bool,
     pub close_to_tray: bool,
     pub appearance_mode: String,
@@ -33,6 +34,7 @@ impl Default for Config {
             hotkey: "Alt+F10".into(),
             clips_dir: None,
             start_buffer_on_launch: false,
+            clip_saved_sound: true,
             start_with_windows: false,
             close_to_tray: true,
             appearance_mode: "liquid".into(),
@@ -53,6 +55,8 @@ impl Default for Config {
 #[serde(default, deny_unknown_fields)]
 pub struct DriveOptions {
     pub auto_upload: bool,
+    /// Opt-in: stage only newly captured clips, and remove staged media only after verified upload.
+    pub cloud_only: bool,
     pub auto_copy: bool,
     pub anyone_with_link: bool,
     #[serde(alias = "drive_folder_id")]
@@ -70,6 +74,7 @@ impl Default for DriveOptions {
     fn default() -> Self {
         Self {
             auto_upload: false,
+            cloud_only: false,
             auto_copy: false,
             anyone_with_link: false,
             folder_id: String::new(),
@@ -220,9 +225,12 @@ impl Paths {
         if !self.config.exists() {
             return Ok((self.load_or_create_unlocked()?, false));
         }
-        let bytes = fs::read(&self.config).context("could not read config.toml")?;
+        let bytes = read_bounded(&self.config, 1024 * 1024, "config.toml")?;
         match self.parse_config(&bytes) {
-            Ok(cfg) => Ok((cfg, false)),
+            Ok(mut cfg) => {
+                crate::dependency_setup::resolve_options(&mut cfg.recorder)?;
+                Ok((cfg, false))
+            }
             Err(_) => {
                 let backup = self
                     .config
@@ -262,26 +270,56 @@ impl Paths {
         }
         cfg.drive.anyone_with_link = false;
         cfg.validate(self)?;
-        crate::dependency_setup::resolve_options(&mut cfg.recorder)?;
         Ok(cfg)
     }
     pub fn load(&self) -> Result<Config> {
-        let bytes = fs::read(&self.config).context("could not read config.toml")?;
-        self.parse_config(&bytes)
+        let bytes = read_bounded(&self.config, 1024 * 1024, "config.toml")?;
+        let mut cfg = self.parse_config(&bytes)?;
+        crate::dependency_setup::resolve_options(&mut cfg.recorder)?;
+        Ok(cfg)
+    }
+    /// Persist only the shortcut, preserving unrelated edits and Drive routing.
+    pub fn save_hotkey(&self, hotkey: &str) -> Result<()> {
+        let hotkey = hotkey.trim();
+        anyhow::ensure!(
+            hotkey.len() <= 80 && hotkey.parse::<global_hotkey::hotkey::HotKey>().is_ok(),
+            "Invalid clip hotkey"
+        );
+        let _lock = ConfigLock::acquire()?;
+        let old = String::from_utf8(read_bounded(&self.config, 1024 * 1024, "config.toml")?)?;
+        let mut d = old
+            .trim_start_matches('\u{feff}')
+            .parse::<toml_edit::DocumentMut>()?;
+        d["hotkey"] = toml_edit::value(hotkey);
+        atomic_write(&self.config, d.to_string().as_bytes())
     }
     pub fn save_ui_settings(&self, next: &Config) -> Result<()> {
         let _lock = ConfigLock::acquire()?;
-        let old = fs::read_to_string(&self.config)?;
+        let old = String::from_utf8(read_bounded(&self.config, 1024 * 1024, "config.toml")?)?;
         let mut d = old
             .trim_start_matches('\u{feff}')
             .parse::<toml_edit::DocumentMut>()?;
         use toml_edit::{value, Item, Table};
+        if next.drive.cloud_only {
+            // The picker can change the route independently of the recorder.
+            // Do not save destructive-storage opt-in against a stale grant.
+            let current = self.parse_config(old.as_bytes())?;
+            anyhow::ensure!(
+                next.drive.auto_upload
+                    && current.drive.folder_owner_session.is_some()
+                    && current.drive.folder_owner_session == next.drive.folder_owner_session
+                    && current.drive.destination()? == next.drive.destination()?,
+                "The Google Drive destination changed. Choose it again before enabling Drive-only storage."
+            );
+        }
         d["hotkey"] = value(next.hotkey.clone());
         if let Some(ref path) = next.clips_dir {
             d["clips_dir"] = value(path.to_string_lossy().to_string());
         } else {
             d.remove("clips_dir");
         }
+        d["start_buffer_on_launch"] = value(next.start_buffer_on_launch);
+        d["clip_saved_sound"] = value(next.clip_saved_sound);
         d["start_with_windows"] = value(next.start_with_windows);
         d["close_to_tray"] = value(next.close_to_tray);
         d["appearance_mode"] = value(next.appearance_mode.clone());
@@ -339,6 +377,8 @@ impl Paths {
             "capture_window_exe",
             next.recorder.capture_window_exe.clone().map(value),
         );
+        r["offset_x"] = value(i64::from(next.recorder.offset_x));
+        r["offset_y"] = value(i64::from(next.recorder.offset_y));
         maybe(r, "width", next.recorder.width.map(|v| value(i64::from(v))));
         maybe(
             r,
@@ -363,6 +403,7 @@ impl Paths {
             .as_table_mut()
             .context("[drive] must be a table")?;
         drive["auto_upload"] = value(next.drive.auto_upload);
+        drive["cloud_only"] = value(next.drive.cloud_only);
         drive["auto_copy"] = value(next.drive.auto_copy);
         drive["anyone_with_link"] = value(next.drive.anyone_with_link);
         drive["organize_by_date"] = value(next.drive.organize_by_date);
@@ -371,10 +412,7 @@ impl Paths {
     }
     pub fn import_oauth_desktop(&self, source: &Path) -> Result<()> {
         developer_oauth_import_allowed()?;
-        let bytes = fs::read(source).context("could not read the selected OAuth Desktop JSON")?;
-        if bytes.len() > 128 * 1024 {
-            bail!("OAuth JSON is unexpectedly large")
-        }
+        let bytes = read_bounded(source, 128 * 1024, "OAuth Desktop JSON")?;
         let picked: DesktopCredentials = serde_json::from_slice(&bytes).map_err(|_| {
             anyhow!("Choose a Desktop app OAuth JSON, not a Web client or service account.")
         })?;
@@ -389,15 +427,17 @@ impl Paths {
         }
         let _lock = ConfigLock::acquire()?;
         let _ = self.load()?;
-        let old = fs::read_to_string(&self.config)?;
+        let old = String::from_utf8(read_bounded(&self.config, 1024 * 1024, "config.toml")?)?;
         let mut d = old
             .trim_start_matches('\u{feff}')
             .parse::<toml_edit::DocumentMut>()?;
         let dest = self.local.join("oauth").join("desktop-client.json");
+        // Disable the old grant's route before replacing its credential file. A
+        // failed write or interrupted import must not leave cloud-only capture
+        // bound to the old account under a newly imported client.
+        clear_route_in_document(&mut d)?;
+        atomic_write(&self.config, d.to_string().as_bytes())?;
         atomic_write(&dest, &bytes)?;
-        if d.get("drive").is_none() {
-            d["drive"] = toml_edit::Item::Table(toml_edit::Table::new());
-        }
         let drive = d["drive"]
             .as_table_mut()
             .context("[drive] must be a table")?;
@@ -408,29 +448,18 @@ impl Paths {
     }
     pub fn clear_drive_route(&self) -> Result<()> {
         let _lock = ConfigLock::acquire()?;
-        let old = fs::read_to_string(&self.config)?;
+        let old = String::from_utf8(read_bounded(&self.config, 1024 * 1024, "config.toml")?)?;
         let mut doc = old
             .trim_start_matches('\u{feff}')
             .parse::<toml_edit::DocumentMut>()?;
-        if doc.get("drive").is_none() {
-            doc["drive"] = toml_edit::Item::Table(toml_edit::Table::new());
-        }
-        let table = doc["drive"]
-            .as_table_mut()
-            .context("[drive] must be a table")?;
-        table.remove("drive_folder_id");
-        table["folder_id"] = toml_edit::value("");
-        table["folder_name"] = toml_edit::value("");
-        table.remove("folder_owner_session");
-        table["auto_upload"] = toml_edit::value(false);
-        table["anyone_with_link"] = toml_edit::value(false);
+        clear_route_in_document(&mut doc)?;
         atomic_write(&self.config, doc.to_string().as_bytes())
     }
 
     pub fn save_destination(&self, id: &str, name: &str, owner_session: uuid::Uuid) -> Result<()> {
         let _lock = ConfigLock::acquire()?;
         let _ = self.load()?;
-        let old = fs::read_to_string(&self.config)?;
+        let old = String::from_utf8(read_bounded(&self.config, 1024 * 1024, "config.toml")?)?;
         let mut doc = old
             .trim_start_matches('\u{feff}')
             .parse::<toml_edit::DocumentMut>()?;
@@ -447,6 +476,23 @@ impl Paths {
         atomic_write(&self.config, doc.to_string().as_bytes())
     }
 }
+fn clear_route_in_document(doc: &mut toml_edit::DocumentMut) -> Result<()> {
+    if doc.get("drive").is_none() {
+        doc["drive"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let table = doc["drive"]
+        .as_table_mut()
+        .context("[drive] must be a table")?;
+    table.remove("drive_folder_id");
+    table["folder_id"] = toml_edit::value("");
+    table["folder_name"] = toml_edit::value("");
+    table.remove("folder_owner_session");
+    table["auto_upload"] = toml_edit::value(false);
+    table["cloud_only"] = toml_edit::value(false);
+    table["anyone_with_link"] = toml_edit::value(false);
+    Ok(())
+}
+
 impl Config {
     pub fn ui_settings(&self) -> crate::ui_model::SettingsData {
         crate::ui_model::SettingsData {
@@ -479,10 +525,13 @@ impl Config {
             mute_desktop: self.mute_desktop,
             mute_mic: self.mute_mic,
             auto_upload: self.drive.auto_upload,
+            cloud_only: self.drive.cloud_only,
             auto_copy: self.drive.auto_copy,
             anyone_with_link: self.drive.anyone_with_link,
             organize_by_date: self.drive.organize_by_date,
             organize_by_game: self.drive.organize_by_game,
+            start_buffer_on_launch: self.start_buffer_on_launch,
+            clip_saved_sound: self.clip_saved_sound,
             start_with_windows: self.start_with_windows,
             close_to_tray: self.close_to_tray,
             appearance_mode: self.appearance_mode.clone(),
@@ -559,11 +608,14 @@ impl Config {
         next.recorder.mic_device = x.mic;
         next.mute_desktop = x.mute_desktop;
         next.mute_mic = x.mute_mic;
-        next.drive.auto_upload = x.auto_upload;
+        next.drive.cloud_only = x.cloud_only;
+        next.drive.auto_upload = x.auto_upload || x.cloud_only;
         next.drive.auto_copy = x.auto_copy;
         next.drive.anyone_with_link = false;
         next.drive.organize_by_date = x.organize_by_date;
         next.drive.organize_by_game = x.organize_by_game;
+        next.start_buffer_on_launch = x.start_buffer_on_launch;
+        next.clip_saved_sound = x.clip_saved_sound;
         next.start_with_windows = x.start_with_windows;
         next.close_to_tray = x.close_to_tray;
         next.appearance_mode = x.appearance_mode;
@@ -603,11 +655,11 @@ impl Config {
         if !clips.is_absolute() {
             bail!("clips_dir must be an absolute path")
         }
-        if ["buffer", "oauth", "queue"]
+        if ["buffer", "oauth", "queue", "cloud-staging"]
             .iter()
-            .any(|p| clips.starts_with(paths.local.join(p)))
+            .any(|p| reserved_clip_path(&clips, &paths.local.join(p)))
         {
-            bail!("clips_dir must not be in the buffer, OAuth or queue directories")
+            bail!("clips_dir must not be in the buffer, OAuth, queue or Drive staging directories")
         }
         if !matches!(self.recorder.segment_seconds, 1 | 2 | 3 | 5)
             || !(15..=120).contains(&self.recorder.fps)
@@ -617,11 +669,58 @@ impl Config {
         if !self.drive.folder_id.trim().is_empty() {
             self.drive.destination()?;
         }
+        if self.drive.cloud_only {
+            anyhow::ensure!(
+                self.drive.auto_upload && self.drive.folder_owner_session.is_some(),
+                "Drive-only storage requires automatic uploads and a selected, authorized Drive destination."
+            );
+            self.drive.destination()?;
+        }
         self.recorder.validate()?;
+        crate::dependency_setup::validate_tool_paths(&self.recorder)?;
         self.drive.scope_name()?;
         Ok(())
     }
 }
+/// Avoid aliases into private app-owned storage, including case-insensitive
+/// Windows spellings and links in an existing ancestor of a not-yet-created path.
+/// The uploader also validates the staged file and its ancestors at cleanup time.
+fn resolve_existing_ancestor(path: &Path) -> PathBuf {
+    let mut at = path;
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(mut base) = fs::canonicalize(at) {
+            for part in tail.iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        let (Some(name), Some(parent)) = (at.file_name(), at.parent()) else {
+            return path.to_owned();
+        };
+        tail.push(name.to_owned());
+        at = parent;
+    }
+}
+
+fn reserved_clip_path(candidate: &Path, reserved: &Path) -> bool {
+    fn contains(candidate: &Path, reserved: &Path) -> bool {
+        let c: Vec<_> = candidate.components().collect();
+        let r: Vec<_> = reserved.components().collect();
+        c.len() >= r.len()
+            && c.iter().zip(&r).all(|(a, b)| {
+                a.as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+            })
+    }
+    contains(candidate, reserved)
+        || contains(
+            &resolve_existing_ancestor(candidate),
+            &resolve_existing_ancestor(reserved),
+        )
+}
+
 pub struct Credentials {
     pub client_id: String,
     pub client_secret: Option<String>,
@@ -732,8 +831,7 @@ impl DriveOptions {
                 let path = self.desktop_credentials.as_ref().context(
                     "RustyClip was built without public Google Desktop OAuth credentials; use a configured release or explicitly import a development Desktop JSON",
                 )?;
-                let bytes =
-                    fs::read(path).context("can't read the Desktop OAuth credentials file")?;
+                let bytes = read_bounded(path, 128 * 1024, "OAuth Desktop JSON")?;
                 let parsed: DesktopCredentials = serde_json::from_slice(&bytes)
                     .map_err(|_| anyhow!("OAuth JSON must be a downloaded Desktop app client"))?;
                 parsed.installed
@@ -764,6 +862,19 @@ impl DriveOptions {
         }
     }
 }
+/// Avoid allocating arbitrary amounts of memory for settings or credential files.
+/// Read one extra byte to catch oversized inputs even if a file grows after it is opened.
+fn read_bounded(path: &Path, limit: u64, label: &str) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .with_context(|| format!("could not open {label}"))?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("could not read {label}"))?;
+    anyhow::ensure!(bytes.len() as u64 <= limit, "{label} is unexpectedly large");
+    Ok(bytes)
+}
+
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("missing parent directory")?;
     fs::create_dir_all(dir)?;
@@ -815,6 +926,74 @@ mod recovery_tests {
     }
 
     #[test]
+    fn independent_hotkey_write_preserves_all_other_config_fields() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().into(),
+        };
+        let original =
+            "# Keep comment\nhotkey = 'F8'\n[recorder]\nfps = 60\n[drive]\nauto_upload = false\n";
+        fs::write(&paths.config, original)?;
+        paths.save_hotkey("Ctrl+Shift+F9")?;
+        let result = fs::read_to_string(&paths.config)?;
+        assert!(result.contains("# Keep comment"));
+        let mut before = original.parse::<toml_edit::DocumentMut>()?;
+        let mut after = result.parse::<toml_edit::DocumentMut>()?;
+        assert_eq!(after["hotkey"].as_str(), Some("Ctrl+Shift+F9"));
+        before.remove("hotkey");
+        after.remove("hotkey");
+        assert_eq!(before.to_string(), after.to_string());
+        assert!(paths.save_hotkey("invalid request").is_err());
+        assert_eq!(fs::read_to_string(&paths.config)?, result);
+        Ok(())
+    }
+
+    #[test]
+    fn app_launch_buffer_preference_round_trips_via_system_settings() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().into(),
+        };
+        let cfg = paths.load_or_create()?;
+        assert!(!cfg.ui_settings().start_buffer_on_launch);
+        let mut ui = cfg.ui_settings();
+        ui.start_buffer_on_launch = true;
+        let next = cfg.with_ui(ui, &paths)?;
+        paths.save_ui_settings(&next)?;
+        let saved = paths.load()?;
+        assert!(saved.start_buffer_on_launch);
+        assert!(saved.ui_settings().start_buffer_on_launch);
+        assert!(!saved.start_with_windows);
+        assert!(!saved.drive.auto_upload);
+        Ok(())
+    }
+
+    #[test]
+    fn successful_clip_chime_defaults_on_and_independent_mute_persists() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().into(),
+        };
+        fs::write(&paths.config, "start_buffer_on_launch = false\n")?;
+        let cfg = paths.load()?;
+        assert!(cfg.clip_saved_sound);
+        let mut ui = cfg.ui_settings();
+        assert!(ui.clip_saved_sound);
+        ui.clip_saved_sound = false;
+        let next = cfg.with_ui(ui, &paths)?;
+        paths.save_ui_settings(&next)?;
+        let saved = paths.load()?;
+        assert!(!saved.clip_saved_sound);
+        assert_eq!(cfg.mute_desktop, saved.mute_desktop);
+        assert_eq!(cfg.mute_mic, saved.mute_mic);
+        assert!(!saved.ui_settings().clip_saved_sound);
+        Ok(())
+    }
+
+    #[test]
     fn fresh_profiles_opt_out_of_capture_and_auto_clipboard() -> Result<()> {
         assert!(!Config::default().start_buffer_on_launch);
         assert!(!DriveOptions::default().auto_copy);
@@ -829,6 +1008,42 @@ mod recovery_tests {
         assert!(!cfg.drive.auto_upload);
         assert!(cfg.recorder.ffmpeg_path.is_absolute());
         assert!(cfg.recorder.ffprobe_path.is_absolute());
+        Ok(())
+    }
+
+    #[test]
+    fn removing_capture_crop_persists_reset_offsets() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().into(),
+        };
+        let original = "[recorder]\nwidth = 640\nheight = 480\noffset_x = 20\noffset_y = 30\n";
+        fs::write(&paths.config, original)?;
+        let cfg = paths.load()?;
+        let mut ui = cfg.ui_settings();
+        ui.width = None;
+        ui.height = None;
+        let next = cfg.with_ui(ui, &paths)?;
+        paths.save_ui_settings(&next)?;
+        let saved = paths.load()?;
+        assert_eq!((saved.recorder.width, saved.recorder.height), (None, None));
+        assert_eq!((saved.recorder.offset_x, saved.recorder.offset_y), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_config_is_not_replaced_at_startup() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().into(),
+        };
+        let original = vec![b' '; 1024 * 1024 + 1];
+        fs::write(&paths.config, &original)?;
+        assert!(paths.load_for_startup().is_err());
+        assert_eq!(fs::read(&paths.config)?, original);
+        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
         Ok(())
     }
 
@@ -950,6 +1165,47 @@ mod public_drive_tests {
         Ok(())
     }
     #[test]
+    fn cloud_only_is_opt_in_and_requires_an_authorized_destination() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().to_path_buf(),
+        };
+        let mut cfg = Config::default();
+        assert!(!cfg.drive.cloud_only);
+        assert!(!cfg.ui_settings().cloud_only);
+        let mut ui = cfg.ui_settings();
+        ui.cloud_only = true;
+        assert!(cfg.with_ui(ui.clone(), &paths).is_err());
+        cfg.drive.folder_id = "root".into();
+        assert!(cfg.with_ui(ui.clone(), &paths).is_err());
+        cfg.drive.folder_owner_session = Some(uuid::Uuid::new_v4());
+        let next = cfg.with_ui(ui, &paths)?;
+        assert!(next.drive.cloud_only && next.drive.auto_upload);
+        assert!(next.ui_settings().cloud_only);
+        Ok(())
+    }
+
+    #[test]
+    fn drive_staging_is_never_an_ordinary_clip_destination() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().to_path_buf(),
+        };
+        let mut cfg = Config::default();
+        for reserved in ["cloud-staging", "CLOUD-STAGING", "cloud-staging\\nested"] {
+            cfg.clips_dir = Some(temp.path().join(reserved));
+            assert!(cfg.validate(&paths).is_err());
+        }
+        assert!(!reserved_clip_path(
+            &temp.path().join("clips"),
+            &temp.path().join("cloud-staging"),
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn old_route_cannot_be_combined_with_new_grant() -> Result<()> {
         let old = uuid::Uuid::new_v4();
         let new = uuid::Uuid::new_v4();
@@ -974,6 +1230,53 @@ mod public_drive_tests {
     }
 
     #[test]
+    fn importing_client_disables_old_cloud_only_route_before_write() -> Result<()> {
+        // This fixture contains no actual credentials or account information.
+        if production_client_ready() {
+            return Ok(()); // Publisher builds reject developer import entirely.
+        }
+        let tmp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: tmp.path().join("config.toml"),
+            local: tmp.path().to_owned(),
+        };
+        fs::write(
+            &paths.config,
+            r#"hotkey = "Alt+F10"
+[drive]
+folder_id = "root"
+folder_name = "Old destination"
+folder_owner_session = "00000000-0000-0000-0000-000000000001"
+auto_upload = true
+cloud_only = true
+organize_by_game = true
+"#,
+        )?;
+        let source = tmp.path().join("fixture.json");
+        fs::write(
+            &source,
+            r#"{"installed":{"client_id":"synthetic-fixture.apps.googleusercontent.com","client_secret":"synthetic-placeholder"}}"#,
+        )?;
+        // Simulate an interrupted credential replacement: the destination is a directory.
+        let dest = tmp.path().join("oauth").join("desktop-client.json");
+        fs::create_dir_all(&dest)?;
+        assert!(paths.import_oauth_desktop(&source).is_err());
+        let failed_cfg = paths.load()?;
+        assert!(!failed_cfg.drive.cloud_only && !failed_cfg.drive.auto_upload);
+        assert!(
+            failed_cfg.drive.folder_id.is_empty()
+                && failed_cfg.drive.folder_owner_session.is_none()
+        );
+        fs::remove_dir(&dest)?;
+        paths.import_oauth_desktop(&source)?;
+        let cfg = paths.load()?;
+        assert!(!cfg.drive.cloud_only && !cfg.drive.auto_upload);
+        assert!(cfg.drive.folder_id.is_empty() && cfg.drive.folder_owner_session.is_none());
+        assert!(cfg.drive.organize_by_game);
+        Ok(())
+    }
+
+    #[test]
     fn clear_drive_route_preserves_other_settings() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let paths = Paths {
@@ -988,6 +1291,7 @@ folder_id = "root"
 folder_name = "My Drive"
 folder_owner_session = "00000000-0000-0000-0000-000000000001"
 auto_upload = true
+cloud_only = true
 anyone_with_link = true
 organize_by_game = true
 "#,
@@ -1002,6 +1306,7 @@ organize_by_game = true
             .and_then(|t| t.get("folder_owner_session"))
             .is_none());
         assert_eq!(data["drive"]["auto_upload"].as_bool(), Some(false));
+        assert_eq!(data["drive"]["cloud_only"].as_bool(), Some(false));
         assert_eq!(data["drive"]["anyone_with_link"].as_bool(), Some(false));
         assert_eq!(data["drive"]["organize_by_game"].as_bool(), Some(true));
         Ok(())

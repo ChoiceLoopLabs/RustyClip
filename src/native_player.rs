@@ -1,9 +1,9 @@
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use std::{
     cell::RefCell,
-    ffi::c_void,
-    os::windows::ffi::OsStrExt,
-    path::PathBuf,
+    ffi::{c_void, OsString},
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::{Component, Path, PathBuf, Prefix},
     ptr::null_mut,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -76,6 +76,48 @@ fn factory() -> Result<CreatePlayer> {
         .ok_or_else(|| anyhow!("Native media playback is unavailable on this Windows edition."))
 }
 
+/// Media Foundation interprets the Win32 verbatim path prefix as a network URL
+/// and returns ERROR_BAD_NETPATH (0x80070035), even for a normal local MP4.
+/// Only normalize an absolute DOS drive path, and prove that the ordinary path
+/// still identifies the same canonical file before opening it. In particular,
+/// never rewrite UNC, device paths or arbitrary extended namespaces into URLs.
+fn media_foundation_path(path: &Path) -> Result<PathBuf> {
+    ensure!(
+        path.is_absolute(),
+        "Playback requires an absolute local recording."
+    );
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        bail!("Playback requires a local drive path.");
+    };
+    let normal = match prefix.kind() {
+        Prefix::Disk(_) => path.to_owned(),
+        Prefix::VerbatimDisk(_) => {
+            // Prefix::VerbatimDisk is exactly \\?\X:. Preserve arbitrary UTF-16
+            // (including non-UTF-8 filenames) rather than using lossy conversion.
+            let ordinary: Vec<u16> = path.as_os_str().encode_wide().skip(4).collect();
+            PathBuf::from(OsString::from_wide(&ordinary))
+        }
+        _ => bail!("Playback requires an ordinary local drive path."),
+    };
+    ensure!(
+        crate::catalog::normal_local_file(&normal).is_ok(),
+        "The local recording is unavailable."
+    );
+    if normal != path {
+        let canonical = path
+            .canonicalize()
+            .map_err(|_| anyhow!("The local recording is unavailable."))?;
+        let converted = normal
+            .canonicalize()
+            .map_err(|_| anyhow!("Playback could not resolve the local recording."))?;
+        ensure!(
+            canonical == converted,
+            "Playback path resolved to a different file."
+        );
+    }
+    Ok(normal)
+}
+
 pub fn launch(path: PathBuf, result: impl FnOnce(Result<()>) + Send + 'static) -> Result<()> {
     // The recorder already validated the stable catalog ID; recheck when opening in the
     // separate dashboard process. Do not accept URLs, devices, directories or symlinks.
@@ -84,7 +126,7 @@ pub fn launch(path: PathBuf, result: impl FnOnce(Result<()>) + Send + 'static) -
             .extension()
             .and_then(|v| v.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
-        || !path.symlink_metadata()?.file_type().is_file()
+        || crate::catalog::normal_local_file(&path).is_err()
     {
         bail!("Invalid local recording.");
     }
@@ -142,6 +184,7 @@ fn current() -> Option<IMFPMediaPlayer> {
 // SAFETY: this worker owns the COM apartment, media player and HWNDs. The message loop
 // is the only accessor. No RefCell borrow is held while calling an external API.
 fn run(path: PathBuf) -> Result<()> {
+    let path = media_foundation_path(&path)?;
     let create = factory()?;
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
@@ -219,7 +262,13 @@ fn run(path: PathBuf) -> Result<()> {
         let hr = create(source.as_ptr(), 1, 0, null_mut(), video, &mut raw);
         if hr < 0 || raw.is_null() {
             DestroyWindow(hwnd);
-            bail!("Windows could not decode this recording.");
+            if hr < 0 {
+                bail!(
+                    "Windows could not open this recording (0x{:08X}).",
+                    hr as u32
+                );
+            }
+            bail!("Windows returned no playback interface.");
         }
         // COM returns one owned reference; this interface takes ownership and releases it.
         use windows::core::Interface;
@@ -247,18 +296,30 @@ fn run(path: PathBuf) -> Result<()> {
         ShowWindow(hwnd, SW_SHOW);
         SetTimer(hwnd, TICK, 180, None);
         let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        let loop_result = loop {
+            let code = GetMessageW(&mut msg, null_mut(), 0, 0);
+            if code <= 0 {
+                break if code == -1 {
+                    Err(anyhow!("Windows playback message loop failed."))
+                } else {
+                    Ok(())
+                };
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
-        }
-        STATE.with(|slot| {
-            if let Some(w) = slot.borrow_mut().take() {
-                if let Some(player) = w.player {
-                    let _ = player.Shutdown();
-                }
+        };
+        // Take ownership before calling Shutdown: COM can dispatch nested messages.
+        let state = STATE.with(|slot| slot.borrow_mut().take());
+        if let Some(w) = state {
+            if let Some(player) = w.player {
+                let _ = player.Shutdown();
             }
-        });
-        Ok(())
+        }
+        if IsWindow(hwnd) != 0 {
+            KillTimer(hwnd, TICK);
+            DestroyWindow(hwnd);
+        }
+        loop_result
     }
 }
 unsafe fn layout(hwnd: HWND) {
@@ -424,6 +485,14 @@ unsafe fn toggle_full(hwnd: HWND) {
 }
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        WM_GETMINMAXINFO if l != 0 => {
+            // Fixed playback controls need at least 524 client pixels. Preserve
+            // access to every control even when dragging the window smaller.
+            let info = &mut *(l as *mut MINMAXINFO);
+            info.ptMinTrackSize.x = info.ptMinTrackSize.x.max(580);
+            info.ptMinTrackSize.y = info.ptMinTrackSize.y.max(240);
+            0
+        }
         WM_SIZE => {
             STATE.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
@@ -483,10 +552,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 if let Some(path) =
                     STATE.with(|slot| slot.borrow().as_ref().map(|s| s.path.clone()))
                 {
-                    if let Some(p) = current() {
-                        let _ = p.Pause();
+                    if crate::catalog::normal_local_file(&path).is_ok()
+                        && open::that_detached(&path).is_ok()
+                    {
+                        // Do not stop a playable session if the external launch fails.
+                        if let Some(p) = current() {
+                            let _ = p.Pause();
+                        }
+                    } else {
+                        MessageBoxW(hwnd, wide("The local clip is unavailable or Windows could not open it. Use Google Drive for uploaded clips.").as_ptr(), wide("RustyClip Player").as_ptr(), MB_OK | MB_ICONWARNING);
                     }
-                    let _ = open::that_detached(path);
                 }
                 return 0;
             }
@@ -527,5 +602,42 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             0
         }
         _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_canonical_local_dos_path_without_verbatim_prefix() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("recording with spaces Ω.mp4");
+        std::fs::write(&path, b"test fixture")?;
+        let canonical = path.canonicalize()?;
+        assert!(
+            matches!(canonical.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::VerbatimDisk(_)))
+        );
+        let normal = media_foundation_path(&canonical)?;
+        assert!(
+            matches!(normal.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+        );
+        assert_eq!(normal.canonicalize()?, canonical);
+        assert_eq!(media_foundation_path(&normal)?, normal);
+        Ok(())
+    }
+
+    #[test]
+    fn playback_path_rejects_nonlocal_namespaces_and_missing_files() {
+        for path in [
+            r"\\?\UNC\server\share\recording.mp4",
+            r"\\.\PhysicalDrive0",
+            r"\\server\share\recording.mp4",
+            "relative.mp4",
+        ] {
+            assert!(media_foundation_path(Path::new(path)).is_err());
+        }
+        let temp = tempfile::tempdir().unwrap();
+        assert!(media_foundation_path(&temp.path().join("missing.mp4")).is_err());
     }
 }

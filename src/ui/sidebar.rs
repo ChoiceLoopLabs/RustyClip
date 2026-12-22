@@ -258,18 +258,6 @@ fn hero_shade(rect: Rect, radius: f32, opacity: f32) -> egui::Mesh {
     mesh
 }
 
-fn capture_label(snap: &crate::ui_model::Snapshot) -> (&'static str, Color32) {
-    if snap.paused {
-        ("Replay paused", theme::tone(MUTED))
-    } else if snap.recording && snap.buffered_seconds >= snap.buffer_seconds.max(1) {
-        ("Recording · replay ready", theme::tone(theme::READY))
-    } else if snap.recording {
-        ("Recording · buffering", theme::tone(theme::LIVE))
-    } else {
-        ("Recorder idle", theme::tone(MUTED))
-    }
-}
-
 fn paint_game_icon(ui: &egui::Ui, texture: &TextureHandle, rect: Rect) {
     let source = texture.size_vec2();
     if source.x > 0. && source.y > 0. {
@@ -299,16 +287,12 @@ fn now_playing(
     } else {
         snap.game_title.as_str()
     };
-    let (status, dot) = capture_label(snap);
-    let buffer_target = snap.buffer_seconds.max(1);
-    let buffered = snap.buffered_seconds.min(buffer_target);
-    let fraction = buffered as f32 / buffer_target as f32;
     let height = if compact {
         43.
     } else if short {
         84.
     } else {
-        148.
+        93.
     };
     let customizable =
         !desktop && crate::game_artwork::manual_override_path(&snap.game_id).is_some();
@@ -426,9 +410,6 @@ fn now_playing(
             p.rect_filled(icon_rect, 6, Color32::from_black_alpha(155));
             paint_game_icon(ui, icon, icon_rect.shrink(2.));
         }
-        let indicator = pos2(r.right() - 7., r.bottom() - 7.);
-        p.circle_filled(indicator, 5., Color32::from_rgb(23, 28, 38));
-        p.circle_filled(indicator, 3.2, dot);
     } else {
         let label = if desktop {
             "CURRENT CAPTURE"
@@ -488,64 +469,8 @@ fn now_playing(
             FontId::proportional(17.),
             Color32::WHITE,
         );
-        let status_at = pos2(
-            r.left() + 12.,
-            if short { r.top() + 55. } else { r.top() + 100. },
-        );
-        p.circle_filled(status_at, 3., dot);
-        p.text(
-            status_at + vec2(8., 0.),
-            Align2::LEFT_CENTER,
-            super::library::fit_label(ui, status, r.width() - 28., 11.),
-            FontId::proportional(11.),
-            if short {
-                Color32::WHITE
-            } else {
-                theme::tone(TEXT)
-            },
-        );
-        if !short {
-            let track = Rect::from_min_size(
-                pos2(r.left() + 10., r.top() + 111.),
-                vec2(r.width() - 20., 3.),
-            );
-            p.rect_filled(track, 2, theme::surface(HOVER));
-            p.rect_filled(
-                Rect::from_min_size(track.min, vec2(track.width() * fraction, 3.)),
-                2,
-                dot,
-            );
-        }
-        let bottom = if short { r.top() + 71. } else { r.top() + 133. };
-        p.text(
-            pos2(r.left() + 10., bottom),
-            Align2::LEFT_CENTER,
-            format!("{buffered}/{buffer_target}s"),
-            FontId::proportional(10.),
-            if short {
-                Color32::from_gray(230)
-            } else {
-                theme::tone(MUTED)
-            },
-        );
-        let hotkey_width = (r.width() - 66.).max(0.);
-        let hotkey = super::library::fit_label(ui, &snap.hotkey, hotkey_width, 10.);
-        p.text(
-            pos2(r.right() - 10., bottom),
-            Align2::RIGHT_CENTER,
-            hotkey,
-            FontId::monospace(10.),
-            if short {
-                Color32::from_rgb(254, 201, 105)
-            } else {
-                theme::tone(AMBER)
-            },
-        );
     }
-    let mut tip = format!(
-        "{title}\n{status} · {buffered}/{buffer_target}s replay buffer\n{} to save. Detected metadata; capture still uses the selected display.",
-        snap.hotkey
-    );
+    let mut tip = format!("{title}\nDetected metadata; capture still uses the selected display.");
     if !desktop && texture.is_none() {
         tip.push_str("\nNo suitable game artwork cached; showing a neutral card.");
     }

@@ -295,8 +295,10 @@ impl CloudControls {
         }
         let mut enabled = snapshot.settings.auto_upload;
         let ready = snapshot.drive_connected && snapshot.drive_destination_ready;
-        let can_change =
-            self.upload_since.is_none() && (ready || enabled) && !snapshot.drive_auth_busy;
+        let can_change = !snapshot.settings.cloud_only
+            && self.upload_since.is_none()
+            && (ready || enabled)
+            && !snapshot.drive_auth_busy;
         if ui
             .add_enabled(
                 can_change,
@@ -312,6 +314,10 @@ impl CloudControls {
         }
         let status = if self.upload_since.is_some() {
             "Saving upload preference..."
+        } else if snapshot.settings.cloud_only && ready {
+            "Drive-only: verified new uploads free their temporary local video."
+        } else if snapshot.settings.cloud_only {
+            "Drive-only: temporary clips are retained until their uploads can be verified."
         } else if snapshot.settings.auto_upload && ready {
             "New clips will upload to the selected folder."
         } else if snapshot.settings.auto_upload {
@@ -365,6 +371,8 @@ pub struct DrivePicker {
     pending: Option<Pending>,
     requested: bool,
     connected: bool,
+    auth_epoch: u64,
+    account: String,
     error: Option<String>,
 }
 
@@ -386,6 +394,8 @@ impl Default for DrivePicker {
             pending: None,
             requested: false,
             connected: false,
+            auth_epoch: 0,
+            account: String::new(),
             error: None,
         }
     }
@@ -441,7 +451,11 @@ impl DrivePicker {
     }
 
     fn apply_page(&mut self, page: &FolderPage) {
-        if page.parent != self.parent() || page.query != self.query_applied {
+        if !self.connected
+            || page.auth_epoch != self.auth_epoch
+            || page.parent != self.parent()
+            || page.query != self.query_applied
+        {
             return;
         }
         if let Some(pending) = &self.pending {
@@ -550,19 +564,30 @@ impl DrivePicker {
         });
     }
 
+    pub(super) fn sync_identity(&mut self, snapshot: &Snapshot) {
+        let connected = snapshot.drive_connected && !snapshot.drive_auth_busy;
+        if self.connected != connected
+            || self.auth_epoch != snapshot.drive_auth_epoch
+            || self.account != snapshot.drive_account
+        {
+            self.connected = connected;
+            self.auth_epoch = snapshot.drive_auth_epoch;
+            self.account.clone_from(&snapshot.drive_account);
+            self.requested = false;
+            self.trail.truncate(1);
+            self.clear_listing();
+            self.link_input.clear();
+            self.error = None;
+        }
+    }
+
     pub(super) fn developer_browser(
         &mut self,
         ui: &mut Ui,
         snapshot: &Snapshot,
         commands: &Sender<UiCommand>,
     ) {
-        if self.connected != snapshot.drive_connected {
-            self.connected = snapshot.drive_connected;
-            self.requested = false;
-            self.trail.truncate(1);
-            self.clear_listing();
-            self.error = None;
-        }
+        self.sync_identity(snapshot);
         if self
             .pending
             .as_ref()
@@ -874,9 +899,37 @@ mod tests {
     }
     use super::*;
     #[test]
+    fn account_epoch_change_clears_hidden_browser_and_rejects_late_page() {
+        let mut picker = DrivePicker::default();
+        let mut snap = Snapshot {
+            drive_connected: true,
+            drive_auth_epoch: 1,
+            drive_account: "old".into(),
+            ..Default::default()
+        };
+        picker.sync_identity(&snap);
+        let old_page = FolderPage {
+            auth_epoch: 1,
+            parent: "root".into(),
+            folders: vec![FolderRow {
+                id: "old-folder".into(),
+                name: "old".into(),
+            }],
+            ..Default::default()
+        };
+        picker.apply_page(&old_page);
+        assert_eq!(picker.rows.len(), 1);
+        snap.drive_auth_epoch = 2;
+        snap.drive_account = "new".into();
+        picker.sync_identity(&snap);
+        picker.apply_page(&old_page);
+        assert!(picker.rows.is_empty() && !picker.requested);
+    }
+    #[test]
     fn previous_folder_responses_are_ignored_and_pages_deduplicate() {
         let (sender, receiver) = std::sync::mpsc::channel();
         let mut picker = DrivePicker::default();
+        picker.connected = true;
         picker.enter(
             &sender,
             Breadcrumb {
@@ -886,6 +939,7 @@ mod tests {
         );
         let _ = receiver.recv().expect("list command");
         let mut page = FolderPage {
+            auth_epoch: 0,
             parent: "root".into(),
             query: "".into(),
             folders: vec![FolderRow {

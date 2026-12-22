@@ -145,10 +145,26 @@ fn is_default(path: &Path, stem: &str) -> bool {
     })
 }
 
+/// Validate configuration syntax without consulting the operating system.
+/// Startup recovery must not overwrite valid settings if media-directory lookup fails.
+pub fn validate_tool_paths(opts: &RecorderOptions) -> Result<()> {
+    for (path, stem) in [
+        (&opts.ffmpeg_path, "ffmpeg"),
+        (&opts.ffprobe_path, "ffprobe"),
+    ] {
+        ensure!(
+            is_default(path, stem) || path.is_absolute(),
+            "Use an absolute custom {stem} executable path or the automatic default."
+        );
+    }
+    Ok(())
+}
+
 /// Resolve only the app's documented automatic names, leaving explicit
 /// absolute custom tool choices unchanged. Do not execute a PATH-discovered
 /// program or an ambiguous custom relative path.
 pub fn resolve_options(opts: &mut RecorderOptions) -> Result<()> {
+    validate_tool_paths(opts)?;
     let needs_auto =
         is_default(&opts.ffmpeg_path, "ffmpeg") || is_default(&opts.ffprobe_path, "ffprobe");
     let automatic = if needs_auto {
@@ -168,11 +184,6 @@ pub fn resolve_options(opts: &mut RecorderOptions) -> Result<()> {
                 .as_ref()
                 .context("Automatic media location is unavailable")?
                 .join(format!("{stem}.exe"));
-        } else {
-            ensure!(
-                path.is_absolute(),
-                "Use an absolute custom {stem} executable path or the automatic default."
-            );
         }
     }
     Ok(())

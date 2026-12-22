@@ -13,6 +13,7 @@ const CURRENT: &str = env!("CARGO_PKG_VERSION");
 #[derive(Debug, PartialEq, Eq)]
 enum Status {
     Latest(String),
+    AheadOfStable(String),
     Available { version: String, url: String },
     NotReleased,
 }
@@ -57,6 +58,8 @@ fn interpret(repo: &str, current: &str, release: Release) -> Result<Status, &'st
             version,
             url: expected,
         }
+    } else if latest < current {
+        Status::AheadOfStable(version)
     } else {
         Status::Latest(version)
     })
@@ -182,6 +185,9 @@ impl UpdateView {
             Some(Ok(Status::Latest(v))) => {
                 ui.label(format!("You are up to date (latest stable release: {v})."));
             }
+            Some(Ok(Status::AheadOfStable(v))) => {
+                ui.label(format!("This build is newer than the latest stable release ({v}). Pre-releases are not checked."));
+            }
             Some(Ok(Status::Available { version, url })) => {
                 ui.label(format!("Update available: {version}"));
                 if ui.button("Open GitHub release").clicked() {
@@ -221,7 +227,7 @@ mod tests {
         ));
         assert!(matches!(
             interpret("rusty/clip", "1.0.0", release("v0.10.0")),
-            Ok(Status::Latest(_))
+            Ok(Status::AheadOfStable(_))
         ));
         for tag in [
             "v0.10",

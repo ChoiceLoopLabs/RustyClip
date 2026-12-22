@@ -6,6 +6,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    io::Read,
+    os::windows::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -36,26 +38,97 @@ pub struct ClipMeta {
 }
 fn id_ok(id: &str) -> bool {
     if id.len() > 235
+        || id
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
         || id.contains(['\\', '/', ':', '\0'])
         || !id.to_ascii_lowercase().ends_with(".mp4")
     {
         return false;
     }
+    // Windows resolves device aliases even when they have an extension. Never pass
+    // these names to a shell, media decoder or metadata path.
+    let stem = id
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(*prefix).is_some_and(|s| {
+            matches!(
+                s,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    }) {
+        return false;
+    }
     let mut c = Path::new(id).components();
     matches!(c.next(), Some(Component::Normal(_))) && c.next().is_none()
 }
+pub(crate) fn normal_local_file(path: &Path) -> std::io::Result<fs::Metadata> {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let m = path.symlink_metadata()?;
+    if !m.file_type().is_file() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Not a normal local file",
+        ));
+    }
+    Ok(m)
+}
+pub(crate) const CLOUD_STAGING: &str = "cloud-staging";
+
+/// Only RustyClip's opt-in capture worker writes to this separate private directory.
+/// Historical clips remain in the configured library directory.
+pub(crate) fn staging_dir(paths: &Paths) -> Result<PathBuf> {
+    crate::ui_ipc::require_private_cloud_profile(paths)?;
+    crate::ui_ipc::secure_storage_child(&paths.local, CLOUD_STAGING)
+}
+
+fn existing_staging_dir(paths: &Paths) -> Result<PathBuf> {
+    if !paths.local.join(CLOUD_STAGING).is_dir() {
+        bail!("No cloud staging directory.");
+    }
+    staging_dir(paths)
+}
+
+pub(crate) fn staged_file(paths: &Paths, id: &str) -> Result<PathBuf> {
+    if !id_ok(id) {
+        bail!("Invalid clip name.");
+    }
+    let dir = existing_staging_dir(paths)?;
+    let file = dir.join(id);
+    normal_local_file(&file)?;
+    crate::ui_ipc::verify_private_acl(&file)?;
+    anyhow::ensure!(
+        file.canonicalize()? == dir.join(id),
+        "Cloud staging file was redirected."
+    );
+    Ok(file)
+}
+
+pub(crate) fn is_staged(paths: &Paths, path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|id| staged_file(paths, id).ok())
+        .zip(path.canonicalize().ok())
+        .is_some_and(|(valid, actual)| valid == actual)
+}
+
 pub fn local_file(paths: &Paths, cfg: &Config, id: &str) -> Result<PathBuf> {
     if !id_ok(id) {
         bail!("Invalid clip name.")
     }
     let file = paths.clips(cfg).join(id);
-    let m = file
-        .symlink_metadata()
-        .context("This clip no longer exists on this PC.")?;
-    if !m.file_type().is_file() {
-        bail!("Clip is not a normal local file.")
+    if normal_local_file(&file).is_ok() {
+        return Ok(file);
     }
-    Ok(file)
+    staged_file(paths, id).context("This clip no longer exists or is not a normal local file.")
 }
 fn meta_path(paths: &Paths, id: &str) -> Result<PathBuf> {
     if !id_ok(id) {
@@ -63,11 +136,28 @@ fn meta_path(paths: &Paths, id: &str) -> Result<PathBuf> {
     }
     Ok(paths.local.join("catalog").join(format!("{id}.json")))
 }
+const MAX_METADATA_BYTES: u64 = 64 * 1024;
+fn read_metadata(path: &Path) -> Option<ClipMeta> {
+    // Catalog files are app-created sidecars, not trusted input. Bound both the
+    // allocation and reads (the file can change after the initial stat).
+    if normal_local_file(path).ok()?.len() > MAX_METADATA_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(MAX_METADATA_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_METADATA_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
 pub fn load(paths: &Paths, id: &str) -> ClipMeta {
     meta_path(paths, id)
         .ok()
-        .and_then(|p| fs::read(p).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
+        .and_then(|p| read_metadata(&p))
         .unwrap_or_default()
 }
 // All metadata writes occur in the tray process, across the uploader, thumbnail
@@ -119,12 +209,21 @@ fn cache(paths: &Paths, id: &str, which: &str) -> PathBuf {
 pub fn index(paths: &Paths, cfg: &Config) -> Vec<ClipRow> {
     use std::collections::BTreeMap;
     let mut names = BTreeMap::new();
-    if let Ok(files) = fs::read_dir(paths.clips(cfg)) {
+    let directories = std::iter::once((paths.clips(cfg), false))
+        .chain(existing_staging_dir(paths).ok().map(|dir| (dir, true)));
+    for (dir, staged) in directories {
+        let Ok(files) = fs::read_dir(dir) else {
+            continue;
+        };
         for e in files.flatten() {
-            let id = e.file_name().to_string_lossy().into_owned();
+            let Ok(id) = e.file_name().into_string() else {
+                continue;
+            };
             if id_ok(&id) && e.file_type().is_ok_and(|f| f.is_file()) {
-                if let Ok(m) = e.metadata() {
-                    names.insert(id, (true, stamp(&m), m.len()));
+                if let Ok(m) = normal_local_file(&e.path()) {
+                    names
+                        .entry(id)
+                        .or_insert((true, stamp(&m), m.len(), staged));
                 }
             }
         }
@@ -134,13 +233,13 @@ pub fn index(paths: &Paths, cfg: &Config) -> Vec<ClipRow> {
             let n = e.file_name().to_string_lossy().into_owned();
             if let Some(id) = n.strip_suffix(".json") {
                 if id_ok(id) {
-                    names.entry(id.to_owned()).or_insert((false, 0, 0));
+                    names.entry(id.to_owned()).or_insert((false, 0, 0, false));
                 }
             }
         }
     }
     let mut rows = Vec::new();
-    for (id, (local, time, size)) in names {
+    for (id, (local, time, size, staged)) in names {
         let m = load(paths, &id);
         if m.hidden || (!local && !m.uploaded) {
             continue;
@@ -174,6 +273,7 @@ pub fn index(paths: &Paths, cfg: &Config) -> Vec<ClipRow> {
             artwork_key: m.artwork_key,
             folder: m.folder,
             local,
+            cloud_staging: staged,
             drive_link: m.link,
             status: if m.uploaded {
                 ClipStatus::Uploaded
@@ -183,11 +283,11 @@ pub fn index(paths: &Paths, cfg: &Config) -> Vec<ClipRow> {
             ..ClipRow::default()
         };
         let p = cache(paths, &id, "thumb");
-        if p.is_file() {
+        if !staged && p.is_file() {
             row.thumbnail = Some(p);
         }
         let p = cache(paths, &id, "strip");
-        if p.is_file() {
+        if !staged && p.is_file() {
             row.contact_sheet = Some(p);
         }
         rows.push(row);
@@ -352,6 +452,10 @@ pub async fn inspect(paths: &Paths, cfg: &Config, id: &str) -> Result<ClipMeta> 
 pub async fn prepare(paths: Paths, cfg: Config, id: String, sheet: bool) -> Result<()> {
     let path = local_file(&paths, &cfg, &id)?;
     let m = inspect(&paths, &cfg, &id).await?;
+    // Do not persist derived video images for cloud-only captures.
+    if is_staged(&paths, &path) {
+        return Ok(());
+    }
     let thumb = cache(&paths, &id, "thumb");
     if !thumb.is_file() {
         render(&cfg, &path, &thumb, false, m.duration_ms).await?;
@@ -450,6 +554,50 @@ pub fn recycle(paths: &Paths, cfg: &Config, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clip_ids_reject_windows_device_aliases_and_invalid_characters() {
+        for id in [
+            "CON.mp4",
+            "nUl.foo.mp4",
+            "COM1.mp4",
+            "LPT².mp4",
+            "aux .mp4",
+            "a?.mp4",
+            "a|b.mp4",
+            "a\n.mp4",
+            "../a.mp4",
+            "C:a.mp4",
+        ] {
+            assert!(!id_ok(id), "invalid name accepted: {id:?}");
+        }
+        for id in ["COM10.mp4", "console.mp4", "Replay 1.MP4", "game clip.mp4"] {
+            assert!(id_ok(id), "valid name rejected: {id:?}");
+        }
+    }
+    #[test]
+    fn normal_local_file_rejects_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let directory = temp.path().join("folder.mp4");
+        fs::create_dir(&directory)?;
+        assert!(normal_local_file(&directory).is_err());
+        let file = temp.path().join("file.mp4");
+        fs::write(&file, b"fixture")?;
+        assert!(normal_local_file(&file).is_ok());
+        Ok(())
+    }
+    #[test]
+    fn oversized_catalog_sidecar_is_ignored() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("sidecar.json");
+        fs::write(&path, br#"{"title":"valid"}"#)?;
+        assert_eq!(
+            read_metadata(&path).unwrap().title.as_deref(),
+            Some("valid")
+        );
+        fs::File::create(&path)?.set_len(MAX_METADATA_BYTES + 1)?;
+        assert!(read_metadata(&path).is_none());
+        Ok(())
+    }
     #[test]
     fn probe_reports_actual_audio_vs_missing_and_sanitizes_tags() -> Result<()> {
         let probe: Probe = serde_json::from_str(

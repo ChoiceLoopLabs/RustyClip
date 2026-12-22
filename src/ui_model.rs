@@ -49,6 +49,9 @@ pub struct ClipRow {
     pub contact_sheet: Option<PathBuf>,
     pub drive_link: Option<String>,
     pub local: bool,
+    /// Temporary private staging retained until a Drive-only clip is verified.
+    #[serde(default)]
+    pub cloud_staging: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -91,10 +94,13 @@ pub struct SettingsData {
     pub mute_desktop: bool,
     pub mute_mic: bool,
     pub auto_upload: bool,
+    pub cloud_only: bool,
     pub auto_copy: bool,
     pub anyone_with_link: bool,
     pub organize_by_date: bool,
     pub organize_by_game: bool,
+    pub start_buffer_on_launch: bool,
+    pub clip_saved_sound: bool,
     pub start_with_windows: bool,
     pub close_to_tray: bool,
     pub appearance_mode: String,
@@ -134,10 +140,13 @@ impl Default for SettingsData {
             mute_desktop: false,
             mute_mic: false,
             auto_upload: false,
+            cloud_only: false,
             auto_copy: false,
             anyone_with_link: false,
             organize_by_date: false,
             organize_by_game: false,
+            start_buffer_on_launch: false,
+            clip_saved_sound: true,
             start_with_windows: false,
             close_to_tray: true,
             appearance_mode: "liquid".into(),
@@ -205,9 +214,17 @@ pub struct Snapshot {
     pub drive_auth_can_cancel: bool,
     #[serde(default)]
     pub drive_auth_message: String,
+    #[serde(default)]
+    pub drive_auth_epoch: u64,
     pub drive_account: String,
     pub clips: Vec<ClipRow>,
     pub uploads: Vec<UploadRow>,
+    /// A bounded IPC snapshot may omit older catalog/queue rows, never deleting them.
+    #[serde(default)]
+    pub catalog_truncated: bool,
+    /// Fail-closed state if even non-catalog data cannot fit the IPC limit.
+    #[serde(default)]
+    pub state_error: Option<String>,
     pub settings: SettingsData,
 }
 impl Default for Snapshot {
@@ -239,9 +256,12 @@ impl Default for Snapshot {
             drive_auth_busy: false,
             drive_auth_can_cancel: false,
             drive_auth_message: String::new(),
+            drive_auth_epoch: 0,
             drive_account: String::new(),
             clips: Vec::new(),
             uploads: Vec::new(),
+            catalog_truncated: false,
+            state_error: None,
             settings: SettingsData::default(),
         }
     }
@@ -253,6 +273,8 @@ pub struct FolderRow {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FolderPage {
+    #[serde(default)]
+    pub auth_epoch: u64,
     pub parent: String,
     pub query: String,
     pub folders: Vec<FolderRow>,
@@ -323,6 +345,7 @@ pub enum UiCommand {
     SetFolder(String),
     PickClipsDirectory,
     SaveSettings(SettingsData),
+    SaveHotkey(String),
     ScanDevices,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -332,6 +355,11 @@ pub enum AppEvent {
     Folders(FolderPage),
     Devices(Vec<String>),
     SettingsSaved(bool, String),
+    HotkeySaved {
+        requested: String,
+        success: bool,
+        message: String,
+    },
     ClipsDirectorySelected(String),
     DetectedWindowSelected {
         id: u64,

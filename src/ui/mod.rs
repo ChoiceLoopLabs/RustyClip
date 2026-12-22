@@ -123,17 +123,21 @@ impl Shell {
         for _ in 0..96 {
             match self.rx.try_recv() {
                 Ok(AppEvent::State(s)) => {
+                    self.picker.sync_identity(&s);
+                    self.settings.sync_drive_identity(&s);
+                    self.has_state = s.state_error.is_none();
                     self.snapshot = s;
-                    self.has_state = true;
                 }
                 Ok(AppEvent::Toast(text)) => self.toasts.push(text),
                 Ok(AppEvent::OpenNativePlayer(path)) => {
                     let notice = self.playback_tx.clone();
                     let repaint = ctx.clone();
                     if let Err(error) = crate::native_player::launch(path, move |result| {
-                        if result.is_err() {
-                            let _ =
-                                notice.send("Native playback failed. Use Play in Windows.".into());
+                        if let Err(error) = result {
+                            // Worker errors contain operation names and HRESULTs, not
+                            // the recording path. Keep the specific failure actionable.
+                            tracing::warn!("native playback failed: {error}");
+                            let _ = notice.send(format!("{error} Use Play in Windows if needed."));
                             repaint.request_repaint();
                         }
                     }) {
@@ -162,6 +166,14 @@ impl Shell {
                         self.toasts.push(
                             "Recorder connection closed. Reopen RustyClip from the tray.".into(),
                         );
+                        // This IPC client has no reconnect path. Closing the dashboard
+                        // lets the tray launch a new client instead of focusing a dead one.
+                        if self.close_at.is_none() {
+                            self.close_at =
+                                Some(std::time::Instant::now() + Duration::from_secs(2));
+                        }
+                        ctx.request_repaint_after(Duration::from_secs(2));
+                        clear_live_state(&mut self.snapshot);
                     }
                     self.online = false;
                     break;
@@ -220,6 +232,24 @@ impl Shell {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.menu_button("Actions", |ui| {
+                            // Recorder controls are available on demand, not in the header.
+                            state_chip(ui, &self.snapshot, self.online, self.has_state);
+                            let pause_label = if self.snapshot.paused {
+                                "Resume replay buffer"
+                            } else {
+                                "Pause replay buffer"
+                            };
+                            if ui
+                                .add_enabled(
+                                    self.online && self.has_state,
+                                    theme::secondary(pause_label),
+                                )
+                                .clicked()
+                            {
+                                self.action(UiCommand::TogglePause);
+                                ui.close();
+                            }
+                            ui.separator();
                             if ui.button("Open clips folder").clicked() {
                                 self.action(UiCommand::OpenClips);
                                 ui.close();
@@ -245,38 +275,6 @@ impl Shell {
                                 >= self.snapshot.buffer_seconds.max(1);
                         if compact && clip_button(ui, ready, "").clicked() && ready {
                             self.action(UiCommand::Clip);
-                        }
-                        let pause_label = if self.snapshot.paused {
-                            "Resume"
-                        } else {
-                            "Pause"
-                        };
-                        let label = if compact { "Recorder" } else { pause_label };
-                        if compact {
-                            ui.menu_button(label, |ui| {
-                                state_chip(ui, &self.snapshot, self.online, self.has_state);
-                                if ui
-                                    .add_enabled(
-                                        self.online && self.has_state,
-                                        theme::secondary(pause_label),
-                                    )
-                                    .clicked()
-                                {
-                                    self.action(UiCommand::TogglePause);
-                                    ui.close();
-                                }
-                            });
-                        } else if ui
-                            .add_enabled(
-                                self.online && self.has_state,
-                                theme::secondary(pause_label),
-                            )
-                            .clicked()
-                        {
-                            self.action(UiCommand::TogglePause);
-                        }
-                        if !compact {
-                            state_chip(ui, &self.snapshot, self.online, self.has_state);
                         }
                     });
                 });
@@ -332,6 +330,7 @@ impl eframe::App for Shell {
             },
         );
         if ctx.input(|i| i.viewport().close_requested())
+            && self.online
             && self.has_state
             && !self.snapshot.settings.close_to_tray
             && !self.close_sent
@@ -389,8 +388,17 @@ impl eframe::App for Shell {
                 if !self.online {
                     ui.colored_label(
                         theme::tone(LIVE),
-                        "Recorder disconnected. Your local clips are unchanged.",
+                        "Recorder disconnected. This window will close; reopen RustyClip from the tray.",
                     );
+                    ui.label("No clip or settings operations are available on this connection.");
+                    return;
+                }
+                if let Some(error) = &self.snapshot.state_error {
+                    ui.colored_label(theme::tone(LIVE), error);
+                    return;
+                }
+                if self.snapshot.catalog_truncated {
+                    ui.colored_label(theme::tone(MUTED), "Large library: only part of the catalog and upload list is displayed. All saved records are retained.");
                     ui.add_space(7.);
                 }
                 if !self.has_state && self.online {
@@ -462,6 +470,25 @@ impl eframe::App for Shell {
             180
         }));
     }
+}
+
+// Remove stale live indicators without editing persisted settings or recorded clips.
+fn clear_live_state(snapshot: &mut Snapshot) {
+    snapshot.recording = false;
+    snapshot.paused = true;
+    snapshot.buffered_seconds = 0;
+    snapshot.status = "Recorder disconnected.".into();
+    snapshot.system_audio_level = None;
+    snapshot.mic_audio_level = None;
+    snapshot.loopback_status = None;
+    snapshot.game_id = "desktop".into();
+    snapshot.game_title = "Desktop".into();
+    snapshot.game_artwork = None;
+    snapshot.game_icon = None;
+    snapshot.detected_window = None;
+    snapshot.drive_connected = false;
+    snapshot.drive_destination_ready = false;
+    snapshot.drive_name = "Recorder offline".into();
 }
 
 fn state_chip(ui: &mut egui::Ui, snap: &Snapshot, online: bool, has_state: bool) {
@@ -590,5 +617,31 @@ fn clip_button(ui: &mut egui::Ui, ready: bool, shortcut: &str) -> egui::Response
         res.on_hover_text("Save the current rolling replay.")
     } else {
         res.on_hover_text("Resume the recorder and let the replay buffer fill first.")
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_clears_live_indicators_without_resetting_settings() {
+        let mut snapshot = Snapshot {
+            recording: true,
+            paused: false,
+            buffered_seconds: 30,
+            system_audio_level: Some(0.7),
+            mic_audio_level: Some(0.4),
+            drive_connected: true,
+            drive_destination_ready: true,
+            ..Default::default()
+        };
+        let settings = snapshot.settings.clone();
+        clear_live_state(&mut snapshot);
+        assert!(!snapshot.recording && snapshot.paused);
+        assert_eq!(snapshot.buffered_seconds, 0);
+        assert!(snapshot.system_audio_level.is_none() && snapshot.mic_audio_level.is_none());
+        assert!(!snapshot.drive_connected && !snapshot.drive_destination_ready);
+        assert_eq!(snapshot.settings, settings);
     }
 }

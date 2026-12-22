@@ -41,7 +41,11 @@ impl ClipViewer {
             self.select(clip);
         }
         self.cache.drain(ui.ctx());
-        if self.preview_requested_at.is_none() && clip.local && clip.contact_sheet.is_none() {
+        if self.preview_requested_at.is_none()
+            && clip.local
+            && !clip.cloud_staging
+            && clip.contact_sheet.is_none()
+        {
             self.request_preview(clip, tx);
         }
         let mut back = false;
@@ -89,7 +93,9 @@ impl ClipViewer {
                 RichText::new(format!(
                     "{}  ·  {}",
                     date_label(clip.saved_at, true),
-                    if clip.local {
+                    if clip.cloud_staging {
+                        "Temporary staging · kept until Drive verification"
+                    } else if clip.local {
                         "Local file available"
                     } else {
                         "No local file"
@@ -242,7 +248,7 @@ impl ClipViewer {
         }
 
         ui.add_space(8.0);
-        if clip.local && sheet.is_none() {
+        if clip.local && !clip.cloud_staging && sheet.is_none() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(if clip.contact_sheet.is_some() {
@@ -350,12 +356,17 @@ impl ClipViewer {
                 if ui.button("Open file location").clicked() {
                     send(tx, UiCommand::OpenClipLocation(clip.id.clone()));
                 }
-                if ui.button("Export MP4").clicked() {
+                if ui
+                    .button("Export MP4")
+                    .on_hover_text("Creates a separate local copy on request")
+                    .clicked()
+                {
                     self.dialog = Some(Dialog::Export);
                 }
                 if ui
                     .add_enabled(clip.duration_ms >= 500, egui::Button::new("Trim"))
                     .on_disabled_hover_text("Wait until video duration is available")
+                    .on_hover_text("Creates a separate local trimmed copy on request")
                     .clicked()
                 {
                     self.dialog = Some(Dialog::Trim {
@@ -401,7 +412,7 @@ impl ClipViewer {
                     self.dialog = Some(Dialog::Delete);
                 }
                 response.on_disabled_hover_text(
-                    "Wait for the upload to finish before deleting the local file.",
+                    "Resolve the queued or failed upload before deleting the local file.",
                 );
             }
         });
@@ -534,7 +545,7 @@ fn field(ui: &mut Ui, name: &str, value: &str) {
 }
 
 fn can_remove_local(clip: &ClipRow) -> bool {
-    clip.local && !matches!(&clip.status, ClipStatus::Uploading | ClipStatus::Queued)
+    clip.local && matches!(&clip.status, ClipStatus::Local | ClipStatus::Uploaded)
 }
 
 fn draw_dialog(
@@ -665,6 +676,27 @@ fn frame_uv(ratio: f64) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delete_local_copy_matches_pending_upload_guard() {
+        let mut clip = ClipRow {
+            local: true,
+            ..Default::default()
+        };
+        for status in [
+            ClipStatus::Queued,
+            ClipStatus::Uploading,
+            ClipStatus::Failed,
+        ] {
+            clip.status = status;
+            assert!(!can_remove_local(&clip));
+        }
+        for status in [ClipStatus::Local, ClipStatus::Uploaded] {
+            clip.status = status;
+            assert!(can_remove_local(&clip));
+        }
+        clip.local = false;
+        assert!(!can_remove_local(&clip));
+    }
     #[test]
     fn letterboxed_sheet_uses_real_frame_hitboxes() {
         let strip = Rect::from_min_size(pos2(0.0, 0.0), vec2(1066.0, 64.0));

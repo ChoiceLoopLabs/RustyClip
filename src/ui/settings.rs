@@ -38,12 +38,16 @@ pub struct SettingsView {
     scan_since: Option<Instant>,
     scanned: bool,
     capturing: bool,
+    pending_hotkey: Option<String>,
     notice: Option<(bool, String)>,
     cloud: super::drive_picker::CloudControls,
     developer_folders: super::drive_picker::DrivePicker,
 }
 
 impl SettingsView {
+    pub(super) fn sync_drive_identity(&mut self, snapshot: &Snapshot) {
+        self.developer_folders.sync_identity(snapshot);
+    }
     pub(super) fn open_audio(&mut self) {
         self.tab = SettingsTab::Audio;
     }
@@ -89,8 +93,29 @@ impl SettingsView {
                 self.scan_pending = false;
                 self.scan_since = None;
             }
+            AppEvent::HotkeySaved {
+                requested,
+                success,
+                message,
+            } => {
+                if self.pending_hotkey.as_ref() != Some(requested) {
+                    return;
+                }
+                self.pending_hotkey = None;
+                self.waiting = false;
+                self.waiting_since = None;
+                if *success {
+                    if let Some(baseline) = &mut self.baseline {
+                        baseline.hotkey.clone_from(requested);
+                    }
+                }
+                if let (Some(draft), Some(baseline)) = (&mut self.draft, &self.baseline) {
+                    draft.hotkey.clone_from(&baseline.hotkey);
+                }
+                self.notice = Some((*success, message.clone()));
+            }
             AppEvent::SettingsSaved(ok, message) => {
-                if !self.waiting {
+                if !self.waiting || self.pending_hotkey.is_some() {
                     return;
                 }
                 self.waiting = false;
@@ -108,8 +133,35 @@ impl SettingsView {
     }
 
     fn synchronize(&mut self, settings: &SettingsData) {
-        if self.waiting || self.last_snapshot.as_ref() == Some(settings) {
+        if self.waiting {
             return;
+        }
+        // A conflict can resolve when an external edit is reverted, or when the
+        // user's draft is edited to match the currently active settings.
+        if self.external_change {
+            if self.draft.as_ref() == Some(settings) {
+                self.baseline = Some(settings.clone());
+                self.last_snapshot = Some(settings.clone());
+                self.external_change = false;
+                return;
+            }
+            if self.baseline.as_ref() == Some(settings) {
+                self.last_snapshot = Some(settings.clone());
+                self.external_change = false;
+                return;
+            }
+        }
+        if self.last_snapshot.as_ref() == Some(settings) {
+            return;
+        }
+        // Merge a dedicated shortcut receipt without losing unrelated unsaved fields.
+        if let (Some(previous), Some(baseline)) = (&self.last_snapshot, &self.baseline) {
+            let mut merged = previous.clone();
+            merged.hotkey.clone_from(&baseline.hotkey);
+            if &merged == settings {
+                self.last_snapshot = Some(settings.clone());
+                return;
+            }
         }
         let dirty = self.draft != self.baseline;
         self.last_snapshot = Some(settings.clone());
@@ -130,6 +182,7 @@ impl SettingsView {
         {
             self.waiting = false;
             self.waiting_since = None;
+            self.pending_hotkey = None;
             self.notice = Some((
                 false,
                 "Settings response timed out. Check current settings before retrying.".into(),
@@ -286,7 +339,7 @@ impl SettingsView {
                     SettingsTab::Appearance => self.appearance(ui, &mut cfg),
                     SettingsTab::Recorder => self.recorder(ui, &mut cfg, snapshot, tx),
                     SettingsTab::Audio => self.audio(ui, &mut cfg, snapshot, tx),
-                    SettingsTab::Hotkeys => self.hotkey(ui, &mut cfg),
+                    SettingsTab::Hotkeys => self.hotkey(ui, &mut cfg, snapshot, tx),
                     SettingsTab::Drive => self.drive(ui, &mut cfg, snapshot, tx),
                     SettingsTab::System => self.system(ui, &mut cfg, tx),
                     SettingsTab::Advanced => self.advanced(ui, snapshot, tx),
@@ -775,22 +828,69 @@ impl SettingsView {
         );
     }
 
-    fn hotkey(&mut self, ui: &mut egui::Ui, cfg: &mut SettingsData) {
+    fn apply_recorded_hotkey(
+        &mut self,
+        cfg: &mut SettingsData,
+        tx: &Sender<UiCommand>,
+        value: String,
+    ) {
+        let value = value.trim().to_owned();
+        if value.len() > 80 || value.parse::<HotKey>().is_err() {
+            self.notice = Some((
+                false,
+                "That key isn't supported. Try a letter, number, or function key.".into(),
+            ));
+            return;
+        }
+        self.capturing = false;
+        if self.send(tx, UiCommand::SaveHotkey(value.clone())) {
+            cfg.hotkey = value.clone();
+            self.pending_hotkey = Some(value);
+            self.waiting = true;
+            self.waiting_since = Some(Instant::now());
+            self.notice = None;
+        }
+    }
+
+    fn hotkey(
+        &mut self,
+        ui: &mut egui::Ui,
+        cfg: &mut SettingsData,
+        snapshot: &Snapshot,
+        tx: &Sender<UiCommand>,
+    ) {
         card(
             ui,
             "Clip hotkey",
             "Save a replay from a game or the Windows desktop.",
             |ui| {
+                ui.label(format!("Active shortcut: {}", snapshot.hotkey));
+                if self.capturing && ui.input(|input| !input.focused) {
+                    self.capturing = false;
+                }
                 if self.capturing {
                     let key = ui.input(|input| {
                         input.events.iter().find_map(|event| match event {
                             egui::Event::Key {
                                 key,
+                                physical_key,
                                 pressed: true,
                                 repeat: false,
                                 modifiers,
                                 ..
-                            } => Some((*key, *modifiers)),
+                            } => Some((
+                                match key {
+                                    egui::Key::Plus
+                                    | egui::Key::Colon
+                                    | egui::Key::Pipe
+                                    | egui::Key::Questionmark
+                                    | egui::Key::Exclamationmark
+                                    | egui::Key::OpenCurlyBracket
+                                    | egui::Key::CloseCurlyBracket => physical_key.unwrap_or(*key),
+                                    _ => *key,
+                                },
+                                *modifiers,
+                            )),
                             _ => None,
                         })
                     });
@@ -799,48 +899,59 @@ impl SettingsView {
                             self.capturing = false;
                         } else {
                             let value = captured_hotkey(key, modifiers);
-                            if value.parse::<HotKey>().is_ok() {
-                                cfg.hotkey = value;
-                                self.capturing = false;
-                                self.notice = None;
-                            } else {
-                                self.notice = Some((false, "That key isn’t supported. Try a letter, number, or function key.".into()));
-                            }
+                            self.apply_recorded_hotkey(cfg, tx, value);
                         }
                     }
                 }
 
                 ui.horizontal_wrapped(|ui| {
                     ui.add_enabled(
-                        !self.capturing,
+                        !self.capturing && !self.waiting,
                         egui::TextEdit::singleline(&mut cfg.hotkey)
                             .desired_width(164.0)
                             .font(egui::TextStyle::Monospace)
                             .hint_text("Alt+F10"),
                     );
                     if ui
-                        .add(theme::secondary(if self.capturing {
-                            "Cancel capture"
-                        } else {
-                            "Record shortcut"
-                        }))
+                        .add_enabled(
+                            !self.waiting,
+                            theme::secondary(if self.capturing {
+                                "Cancel capture"
+                            } else {
+                                "Record shortcut"
+                            }),
+                        )
                         .clicked()
                     {
                         self.capturing = !self.capturing;
                     }
-                    if ui.add(theme::secondary("Use Alt+F10")).clicked() {
-                        cfg.hotkey = "Alt+F10".into();
-                        self.capturing = false;
+                    if ui
+                        .add_enabled(
+                            !self.waiting && !self.capturing,
+                            theme::secondary("Apply hotkey"),
+                        )
+                        .clicked()
+                    {
+                        let value = cfg.hotkey.clone();
+                        self.apply_recorded_hotkey(cfg, tx, value);
+                    }
+                    if ui
+                        .add_enabled(!self.waiting, theme::secondary("Use Alt+F10"))
+                        .clicked()
+                    {
+                        self.apply_recorded_hotkey(cfg, tx, "Alt+F10".into());
                     }
                 });
                 if self.capturing {
                     ui.label(
-                        RichText::new("Press the shortcut now. Esc cancels.")
-                            .color(theme::tone(AMBER))
-                            .small(),
+                        RichText::new(
+                            "Press the shortcut now to apply it immediately. Esc cancels.",
+                        )
+                        .color(theme::tone(AMBER))
+                        .small(),
                     );
                 } else {
-                    helper(ui, "The existing shortcut stays active unless Windows accepts its replacement. If capture is intercepted, type the shortcut above.");
+                    helper(ui, "Recording a shortcut applies it immediately. Type a shortcut and select Apply hotkey if Windows intercepts it. The active binding is shown above.");
                 }
             },
         );
@@ -871,16 +982,32 @@ impl SettingsView {
         );
         card(
             ui,
-            "Automatic uploads",
-            "Clips are saved locally before anything is uploaded.",
+            "Clip storage",
+            "Choose whether to keep new clips on your PC after uploading.",
             |ui| {
+                let ready = snapshot.drive_connected
+                    && snapshot.drive_destination_ready
+                    && !snapshot.drive_auth_busy;
                 ui.add_enabled(
-                    cfg.auto_upload
-                        || (snapshot.drive_connected && snapshot.drive_destination_ready),
+                    !cfg.cloud_only && (cfg.auto_upload || ready),
                     egui::Checkbox::new(&mut cfg.auto_upload, "Automatically upload new clips"),
                 );
-                if !snapshot.drive_connected || !snapshot.drive_destination_ready {
-                    helper(ui, "Connect an account and choose a destination before enabling automatic uploads.");
+                ui.add_enabled(
+                    cfg.cloud_only || ready,
+                    egui::Checkbox::new(&mut cfg.cloud_only, "Google Drive only (new clips)"),
+                );
+                if cfg.cloud_only {
+                    cfg.auto_upload = true;
+                    helper(ui, "New clips are staged temporarily. Local video is removed only after Google Drive verifies the uploaded file. Unverified or failed uploads stay on this PC so you never lose a clip.");
+                    helper(ui, "Your existing clips are not affected. Sign-out or account changes disable Drive-only storage for new clips; select an authorized destination and enable it again.");
+                } else {
+                    helper(
+                        ui,
+                        "Standard mode keeps the original clip on this PC, even after uploading.",
+                    );
+                }
+                if !ready {
+                    helper(ui, "Connect an account and choose a destination before enabling Drive-only storage or automatic uploads.");
                 }
                 cfg.anyone_with_link = false;
                 ui.checkbox(&mut cfg.auto_copy, "Copy the Drive link after upload");
@@ -945,9 +1072,22 @@ impl SettingsView {
             "Windows startup, tray behavior, and troubleshooting.",
             |ui| {
                 ui.checkbox(
+                    &mut cfg.start_buffer_on_launch,
+                    "Start replay buffer when RustyClip opens",
+                );
+                helper(
+                    ui,
+                    "Applies next launch; check the selected capture and audio sources.",
+                );
+                ui.checkbox(
                     &mut cfg.start_with_windows,
                     "Launch tray recorder at Windows sign-in",
                 );
+                ui.checkbox(
+                    &mut cfg.clip_saved_sound,
+                    "Play a sound when a clip is saved",
+                );
+                helper(ui, "A short chime confirms a saved clip (not an upload). System audio capture may include it in a later replay.");
                 ui.checkbox(&mut cfg.close_to_tray, "Close dashboard to tray");
                 helper(
                     ui,
@@ -1154,7 +1294,13 @@ fn captured_hotkey(key: egui::Key, modifiers: egui::Modifiers) -> String {
     if modifiers.shift {
         parts.push("Shift");
     }
-    parts.push(key.name());
+    parts.push(match key {
+        egui::Key::Equals => "Equal",
+        egui::Key::OpenBracket => "BracketLeft",
+        egui::Key::CloseBracket => "BracketRight",
+        egui::Key::Backtick => "Backquote",
+        _ => key.name(),
+    });
     parts.join("+")
 }
 
@@ -1169,6 +1315,9 @@ fn stage_detected_window(draft: &mut SettingsData, title: &str, exe: &str) {
 }
 
 fn validate(settings: &SettingsData) -> Option<&'static str> {
+    if settings.cloud_only && !settings.auto_upload {
+        return Some("Google Drive-only storage requires automatic uploads.");
+    }
     if !settings.system_audio_volume.is_finite()
         || !(0.0..=2.0).contains(&settings.system_audio_volume)
         || !settings.mic_volume.is_finite()
@@ -1299,6 +1448,10 @@ mod tests {
             .shapes
             .iter()
             .any(|s| contains_text(&s.shape, "Check for updates")));
+        assert!(output
+            .shapes
+            .iter()
+            .any(|s| contains_text(&s.shape, "Start replay buffer when RustyClip opens")));
         assert!(rx.try_recv().is_err()); // rendering alone never checks or sends a recorder command
     }
 
@@ -1311,6 +1464,71 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(captured_hotkey(egui::Key::F10, modifiers), "Ctrl+Alt+F10");
+    }
+
+    #[test]
+    fn recording_a_shortcut_dispatches_immediately_and_receipt_preserves_other_edits() {
+        let mut view = SettingsView {
+            tab: super::SettingsTab::Hotkeys,
+            capturing: true,
+            ..Default::default()
+        };
+        let snapshot = super::Snapshot::default();
+        view.synchronize(&snapshot.settings);
+        view.draft.as_mut().unwrap().buffer_seconds = 40;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            focused: true,
+            events: vec![egui::Event::Key {
+                key: egui::Key::F8,
+                physical_key: Some(egui::Key::F8),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| view.show(ui, &snapshot, &tx));
+        });
+        assert!(
+            matches!(rx.try_recv().unwrap(), super::UiCommand::SaveHotkey(hotkey) if hotkey == "Ctrl+F8")
+        );
+        assert!(view.waiting);
+        assert_eq!(view.draft.as_ref().unwrap().hotkey, "Ctrl+F8");
+        view.event(&AppEvent::HotkeySaved {
+            requested: "Ctrl+F8".into(),
+            success: true,
+            message: "Saved".into(),
+        });
+        // A pre-save snapshot may arrive immediately after the receipt.
+        view.synchronize(&snapshot.settings);
+        let mut current = snapshot.settings.clone();
+        current.hotkey = "Ctrl+F8".into();
+        view.synchronize(&current);
+        assert_eq!(view.baseline.as_ref().unwrap().hotkey, "Ctrl+F8");
+        assert_eq!(view.draft.as_ref().unwrap().buffer_seconds, 40);
+        assert!(!view.external_change);
+    }
+
+    #[test]
+    fn rejected_hotkey_restores_committed_display_without_discarding_other_edits() {
+        let mut view = SettingsView::default();
+        view.synchronize(&SettingsData::default());
+        let mut draft = view.draft.take().unwrap();
+        draft.buffer_seconds = 50;
+        let (tx, _rx) = std::sync::mpsc::channel();
+        view.apply_recorded_hotkey(&mut draft, &tx, "F8".into());
+        view.draft = Some(draft);
+        view.event(&AppEvent::HotkeySaved {
+            requested: "F8".into(),
+            success: false,
+            message: "Conflict".into(),
+        });
+        assert_eq!(view.draft.as_ref().unwrap().hotkey, "Alt+F10");
+        assert_eq!(view.draft.as_ref().unwrap().buffer_seconds, 50);
+        assert!(!view.waiting);
     }
 
     #[test]
@@ -1369,6 +1587,49 @@ mod tests {
         view.synchronize(&external);
         assert_eq!(view.draft, Some(draft));
         assert!(view.external_change);
+    }
+
+    #[test]
+    fn reverting_external_settings_unblocks_original_draft() {
+        let mut view = SettingsView::default();
+        let initial = SettingsData::default();
+        view.synchronize(&initial);
+        let draft = SettingsData {
+            buffer_seconds: 40,
+            ..initial.clone()
+        };
+        view.draft = Some(draft.clone());
+        let external = SettingsData {
+            bitrate_kbps: 20_000,
+            ..initial.clone()
+        };
+        view.synchronize(&external);
+        assert!(view.external_change);
+        view.synchronize(&initial);
+        assert!(!view.external_change);
+        assert_eq!(view.draft, Some(draft));
+        assert_eq!(view.baseline, Some(initial));
+    }
+
+    #[test]
+    fn matching_external_settings_clears_conflict_without_new_snapshot() {
+        let mut view = SettingsView::default();
+        let initial = SettingsData::default();
+        view.synchronize(&initial);
+        let external = SettingsData {
+            bitrate_kbps: 20_000,
+            ..initial.clone()
+        };
+        view.draft = Some(SettingsData {
+            buffer_seconds: 40,
+            ..initial
+        });
+        view.synchronize(&external);
+        assert!(view.external_change);
+        view.draft = Some(external.clone());
+        view.synchronize(&external);
+        assert!(!view.external_change);
+        assert_eq!(view.baseline, Some(external));
     }
 
     #[test]

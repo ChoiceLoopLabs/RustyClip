@@ -36,6 +36,12 @@ struct Job {
     issue: Option<UploadIssue>,
     #[serde(default)]
     original_stamp: Option<ClipStamp>,
+    /// Only newly captured, explicitly staged clips can be purged after verification.
+    #[serde(default)]
+    cloud_only_sha256: Option<String>,
+    /// Durable receipt: fresh Drive verification and catalog write completed.
+    #[serde(default)]
+    cleanup_verified: bool,
     #[serde(default)]
     manual: bool,
     #[serde(default)]
@@ -56,7 +62,9 @@ struct ClipStamp {
     modified_ns: u128,
 }
 fn clip_stamp(path: &Path) -> Result<ClipStamp> {
-    let meta = path.metadata()?;
+    stamp_for_metadata(&path.metadata()?)
+}
+fn stamp_for_metadata(meta: &fs::Metadata) -> Result<ClipStamp> {
     Ok(ClipStamp {
         bytes: meta.len(),
         modified_ns: meta
@@ -69,6 +77,133 @@ fn verify_clip_stamp(path: &Path, stamp: &ClipStamp) -> Result<()> {
     if clip_stamp(path)? != *stamp {
         return Err(UploadIssue::LocalChanged.into());
     }
+    Ok(())
+}
+
+/// Open only a validated staging MP4, exclusively and without following a reparse
+/// point. The same file handle is kept open through hash verification and removal.
+fn open_staged(paths: &Paths, path: &Path, delete: bool) -> Result<fs::File> {
+    use std::os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let id = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("Invalid staging name")?;
+    let expected = catalog::staged_file(paths, id)?;
+    anyhow::ensure!(
+        path.canonicalize()? == expected,
+        "Not a private staging clip."
+    );
+    let mut options = fs::OpenOptions::new();
+    options
+        .read(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    if delete {
+        // GENERIC_READ | DELETE, never DELETE_ON_CLOSE before verification.
+        options.access_mode(0x8000_0000 | 0x0001_0000);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) };
+    anyhow::ensure!(
+        ok != 0
+            && meta.is_file()
+            && meta.file_attributes() & 0x400 == 0
+            && info.nNumberOfLinks == 1,
+        "Staging file is redirected, hard-linked or could not be verified."
+    );
+    let mut name = vec![0u16; 32768];
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle().cast(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+            0,
+        )
+    };
+    anyhow::ensure!(
+        len > 0 && (len as usize) < name.len(),
+        "Could not verify opened staging path."
+    );
+    use std::os::windows::ffi::OsStringExt;
+    let actual = PathBuf::from(std::ffi::OsString::from_wide(&name[..len as usize]));
+    anyhow::ensure!(actual == expected, "Opened staging file was redirected.");
+    Ok(file)
+}
+
+fn hash_open_file(file: &mut fs::File) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut block = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut block)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&block[..count]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn validate_open_staging(
+    file: &mut fs::File,
+    stamp: &ClipStamp,
+    expected: Option<&str>,
+) -> Result<String> {
+    if stamp_for_metadata(&file.metadata()?)? != *stamp {
+        return Err(UploadIssue::LocalChanged.into());
+    }
+    let hash = hash_open_file(file)?;
+    if stamp_for_metadata(&file.metadata()?)? != *stamp
+        || expected.is_some_and(|expected| hash != expected)
+    {
+        return Err(UploadIssue::LocalChanged.into());
+    }
+    Ok(hash)
+}
+
+fn remove_verified_staging(paths: &Paths, job: &Job) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+    };
+    anyhow::ensure!(
+        job.cleanup_verified && job.state.uploaded && job.state.file_id.is_some(),
+        "Missing durable cloud verification receipt."
+    );
+    let expected = job
+        .cloud_only_sha256
+        .as_deref()
+        .context("Missing staging SHA-256.")?;
+    let stamp = job
+        .original_stamp
+        .as_ref()
+        .context("Missing staging source stamp.")?;
+    let mut file = open_staged(paths, &job.path, true)?;
+    validate_open_staging(&mut file, stamp, Some(expected))?;
+    // Delete by the already verified file handle, not by a possibly substituted
+    // path. The file remains open exclusively until this exact handle is closed.
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle().cast(),
+            FileDispositionInfo,
+            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error()).context("Remove verified staged copy");
+    }
+    drop(file);
     Ok(())
 }
 
@@ -219,10 +354,13 @@ fn enqueue_inner(paths: &Paths, cfg: &Config, path: PathBuf, manual: bool) -> Re
     if !cfg.drive.auto_upload && !manual {
         return Ok(false);
     }
-    let _guard = ENQUEUE_LOCK
+    let _guard = QUEUE_LOCK
         .lock()
         .map_err(|_| anyhow!("Upload queue lock unavailable"))?;
-    if all_jobs(paths).iter().any(|j| j.path == path) {
+    if all_jobs(paths)
+        .iter()
+        .any(|j| same_local_clip(&j.path, &path))
+    {
         return Ok(false);
     }
     if path
@@ -255,6 +393,16 @@ fn enqueue_inner(paths: &Paths, cfg: &Config, path: PathBuf, manual: bool) -> Re
         stored_game_folder(&meta)
     });
     let original_stamp = Some(clip_stamp(&path)?);
+    let cloud_only_sha256 = if cfg.drive.cloud_only && catalog::is_staged(paths, &path) {
+        let mut file = open_staged(paths, &path, false)?;
+        Some(validate_open_staging(
+            &mut file,
+            original_stamp.as_ref().unwrap(),
+            None,
+        )?)
+    } else {
+        None
+    };
     let job = Job {
         id: Uuid::new_v4(),
         path,
@@ -267,6 +415,8 @@ fn enqueue_inner(paths: &Paths, cfg: &Config, path: PathBuf, manual: bool) -> Re
         privacy_blocked: false,
         issue: None,
         original_stamp,
+        cloud_only_sha256,
+        cleanup_verified: false,
         manual,
         folder_name: cfg.drive.label(),
         state: UploadState::default(),
@@ -278,7 +428,7 @@ fn enqueue_inner(paths: &Paths, cfg: &Config, path: PathBuf, manual: bool) -> Re
     Ok(true)
 }
 
-static ENQUEUE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static QUEUE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static ACTIVE: std::sync::Mutex<Option<(Uuid, std::time::Instant, u64)>> =
     std::sync::Mutex::new(None);
 
@@ -301,22 +451,89 @@ fn all_jobs(paths: &Paths) -> Vec<Job> {
         })
         .collect()
 }
+fn eligible(job: &Job, profile: &str, session: Uuid, auto: bool, now: i64) -> bool {
+    job.owner_profile == profile
+        && job.owner_session == Some(session)
+        && !job.complete
+        && !matches!(
+            job.issue,
+            Some(UploadIssue::StorageQuota | UploadIssue::LocalChanged)
+        )
+        && (auto || job.manual)
+        && job.next_attempt <= now
+}
+
 fn due_jobs(paths: &Paths, profile: &str, session: Uuid, auto: bool) -> Vec<Job> {
     let now = Utc::now().timestamp();
     let mut list = all_jobs(paths);
-    list.retain(|j| {
-        j.owner_profile == profile
-            && j.owner_session == Some(session)
-            && !j.complete
-            && !matches!(
-                j.issue,
-                Some(UploadIssue::StorageQuota | UploadIssue::LocalChanged)
-            )
-            && (auto || j.manual)
-            && j.next_attempt <= now
-    });
+    list.retain(|j| eligible(j, profile, session, auto, now));
     list.sort_by_key(|j| (j.next_attempt, j.id));
     list
+}
+
+/// The worker keeps a claim through final checkpoint/error handling. Do not hold
+/// either mutex across network requests; the marker protects the in-flight job.
+struct ActiveClaim(Uuid);
+impl Drop for ActiveClaim {
+    fn drop(&mut self) {
+        if let Ok(mut active) = ACTIVE.lock() {
+            if active.as_ref().is_some_and(|entry| entry.0 == self.0) {
+                *active = None;
+            }
+        }
+    }
+}
+
+fn claim_job(
+    paths: &Paths,
+    id: Uuid,
+    profile: &str,
+    session: Uuid,
+    auto: bool,
+) -> Result<Option<(Job, ActiveClaim)>> {
+    // All operations taking both locks obey QUEUE_LOCK -> ACTIVE.
+    let _guard = QUEUE_LOCK
+        .lock()
+        .map_err(|_| anyhow!("Upload queue lock unavailable"))?;
+    let mut active = ACTIVE
+        .lock()
+        .map_err(|_| anyhow!("Upload claim unavailable"))?;
+    if active.is_some() {
+        return Ok(None);
+    }
+    // due_jobs is only a scheduling hint. A retry or completion may have
+    // changed this sealed checkpoint since the scheduler read its snapshot.
+    let Some(job) = read_job(&path_for(paths, id)) else {
+        return Ok(None);
+    };
+    if job.id != id || !eligible(&job, profile, session, auto, Utc::now().timestamp()) {
+        return Ok(None);
+    }
+    *active = Some((id, std::time::Instant::now(), job.state.bytes_done));
+    Ok(Some((job, ActiveClaim(id))))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GrantProblem {
+    Legacy,
+    Missing,
+    Different,
+}
+
+fn grant_problem(job: &Job, current: Option<&(String, Uuid)>) -> Option<GrantProblem> {
+    if job.complete {
+        return None;
+    }
+    match (job.owner_session, current) {
+        (None, _) => Some(GrantProblem::Legacy),
+        (Some(_), None) => Some(GrantProblem::Missing),
+        (Some(session), Some((profile, current_session)))
+            if session != *current_session || job.owner_profile != *profile =>
+        {
+            Some(GrantProblem::Different)
+        }
+        _ => None,
+    }
 }
 pub fn rows(paths: &Paths) -> Vec<(String, crate::ui_model::UploadRow)> {
     use crate::ui_model::{ClipStatus, UploadRow};
@@ -339,14 +556,16 @@ pub fn rows(paths: &Paths) -> Vec<(String, crate::ui_model::UploadRow)> {
         None
     };
     for j in jobs {
-        let wrong_grant = !j.complete
-            && current_grant.as_ref().is_some_and(|(profile, session)| {
-                j.owner_profile != *profile || j.owner_session != Some(*session)
-            });
+        let grant = grant_problem(&j, current_grant.as_ref());
         let Some(name) = j.path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let size = j.path.metadata().map(|m| m.len()).unwrap_or_default();
+        let size = j.path.metadata().map(|m| m.len()).unwrap_or_else(|_| {
+            j.original_stamp
+                .as_ref()
+                .map(|stamp| stamp.bytes)
+                .unwrap_or_default()
+        });
         let mut speed = 0;
         let status = if j.complete {
             ClipStatus::Uploaded
@@ -355,18 +574,24 @@ pub fn rows(paths: &Paths) -> Vec<(String, crate::ui_model::UploadRow)> {
             let t = s.elapsed().as_secs_f64().max(1.0);
             speed = (j.state.bytes_done.saturating_sub(begin) as f64 / t) as u64;
             ClipStatus::Uploading
-        } else if j.failures > 0 || j.privacy_blocked || j.owner_session.is_none() || wrong_grant {
+        } else if j.failures > 0 || j.privacy_blocked || grant.is_some() {
             ClipStatus::Failed
         } else {
             ClipStatus::Queued
         };
         let msg = match status {
+            ClipStatus::Uploaded if j.cleanup_verified && !j.path.exists() => {
+                "Verified in Google Drive; staging removed".to_owned()
+            }
             ClipStatus::Uploaded => "Uploaded".to_owned(),
             ClipStatus::Uploading => "Sending to Google Drive".to_owned(),
-            ClipStatus::Failed if j.owner_session.is_none() => {
+            ClipStatus::Failed if grant == Some(GrantProblem::Legacy) => {
                 "Legacy upload not bound to a verified sign-in; clip kept local".into()
             }
-            ClipStatus::Failed if wrong_grant => {
+            ClipStatus::Failed if grant == Some(GrantProblem::Missing) => {
+                "Google Drive authorization unavailable; clip kept local".into()
+            }
+            ClipStatus::Failed if grant == Some(GrantProblem::Different) => {
                 "Previous Google authorization; clip kept local".into()
             }
             ClipStatus::Failed if j.issue.is_some() => j.issue.unwrap().to_string(),
@@ -397,10 +622,13 @@ pub fn rows(paths: &Paths) -> Vec<(String, crate::ui_model::UploadRow)> {
 }
 pub fn retry(paths: &Paths, id: &str) -> Result<()> {
     let key = Uuid::parse_str(id)?;
+    let _guard = QUEUE_LOCK
+        .lock()
+        .map_err(|_| anyhow!("Upload queue lock unavailable"))?;
     if ACTIVE
         .lock()
-        .ok()
-        .and_then(|a| *a)
+        .map_err(|_| anyhow!("Upload claim unavailable"))?
+        .as_ref()
         .is_some_and(|a| a.0 == key)
     {
         return Err(anyhow!("Upload already running."));
@@ -409,6 +637,9 @@ pub fn retry(paths: &Paths, id: &str) -> Result<()> {
         .into_iter()
         .find(|j| j.id == key && !j.complete)
         .context("No retryable upload was found.")?;
+    if reconcile_missing_receipt(paths, &mut j)? {
+        return Ok(());
+    }
     let cfg = paths.load()?;
     let (creds, drive) = client(&cfg, paths)?;
     anyhow::ensure!(
@@ -426,10 +657,32 @@ pub fn retry(paths: &Paths, id: &str) -> Result<()> {
     save(paths, &j)
 }
 pub fn clear_completed(paths: &Paths) -> Result<()> {
-    for j in all_jobs(paths).into_iter().filter(|j| j.complete) {
+    let _guard = QUEUE_LOCK
+        .lock()
+        .map_err(|_| anyhow!("Upload queue lock unavailable"))?;
+    let active = ACTIVE
+        .lock()
+        .map_err(|_| anyhow!("Upload claim unavailable"))?
+        .as_ref()
+        .map(|a| a.0);
+    for j in all_jobs(paths)
+        .into_iter()
+        .filter(|j| j.complete && active != Some(j.id))
+    {
         fs::remove_file(path_for(paths, j.id))?;
     }
     Ok(())
+}
+pub fn retry_for_clip(paths: &Paths, id: &str) -> Result<bool> {
+    let Some(job) = all_jobs(paths).into_iter().find(|job| {
+        !job.complete
+            && job.path.file_name().and_then(|n| n.to_str()) == Some(id)
+            && (job.issue.is_some() || job.failures > 0 || job.privacy_blocked)
+    }) else {
+        return Ok(false);
+    };
+    retry(paths, &job.id.to_string())?;
+    Ok(true)
 }
 pub fn pending_for(paths: &Paths, id: &str) -> bool {
     all_jobs(paths)
@@ -465,6 +718,12 @@ fn stored_game_folder(meta: &catalog::ClipMeta) -> String {
     } else {
         name.to_owned()
     }
+}
+
+// Different textual paths (eg. drive-letter/case aliases) may refer to the same
+// clip. Keep the queue's original pathname, but deduplicate by canonical path.
+fn same_local_clip(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 fn is_clip(path: &Path) -> bool {
@@ -506,6 +765,16 @@ pub fn drive_view_link(s: &str) -> bool {
             && u.path().starts_with("/file/d/")
     })
 }
+fn drive_link_matches(link: &str, id: &str) -> bool {
+    drive_view_link(link)
+        && url::Url::parse(link.trim()).ok().is_some_and(|url| {
+            let segments = url
+                .path_segments()
+                .map(|parts| parts.collect::<Vec<_>>())
+                .unwrap_or_default();
+            segments.get(2) == Some(&id)
+        })
+}
 pub fn last_link(paths: &Paths) -> Result<String> {
     let link = fs::read_to_string(paths.local.join("last-link.txt"))
         .context("no Drive share link saved yet")?;
@@ -518,6 +787,45 @@ fn say(up: &Sender<Update>, msg: &str) {
     let _ = up.send(Update::Status(msg.into()));
 }
 
+/// Reconcile a verified receipt after a crash between staging deletion and
+/// marking the job complete. This proves only previously verified metadata;
+/// it performs no network request and never deletes any file.
+fn missing_verified_receipt(paths: &Paths, job: &Job) -> Result<bool> {
+    if job.cleanup_verified
+        && job.cloud_only_sha256.is_some()
+        && job.state.uploaded
+        && matches!(job.path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        let id = job
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("Invalid staged ID.")?;
+        let meta = catalog::load(paths, id);
+        anyhow::ensure!(
+            meta.uploaded
+                && meta.drive_file == job.state.file_id
+                && meta
+                    .link
+                    .as_deref()
+                    .zip(job.state.file_id.as_deref())
+                    .is_some_and(|(link, id)| drive_link_matches(link, id)),
+            "Verified receipt exists but catalog link requires recovery."
+        );
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn reconcile_missing_receipt(paths: &Paths, job: &mut Job) -> Result<bool> {
+    if !missing_verified_receipt(paths, job)? {
+        return Ok(false);
+    }
+    job.complete = true;
+    save(paths, job)?;
+    Ok(true)
+}
+
 async fn process(
     paths: &Paths,
     job: &mut Job,
@@ -525,7 +833,19 @@ async fn process(
     cfg: &watch::Receiver<Config>,
     up: &Sender<Update>,
 ) -> Result<()> {
+    if reconcile_missing_receipt(paths, job)? {
+        say(up, "Verified Google Drive save recovered.");
+        return Ok(());
+    }
     validate_local_clip(paths, &cfg.borrow().clone(), &job.path)?;
+    if let Some(expected) = &job.cloud_only_sha256 {
+        let stamp = job
+            .original_stamp
+            .as_ref()
+            .context("Missing staging source stamp.")?;
+        let mut file = open_staged(paths, &job.path, false)?;
+        validate_open_staging(&mut file, stamp, Some(expected))?;
+    }
     if let Some(stamp) = &job.original_stamp {
         verify_clip_stamp(&job.path, stamp)?;
     } else {
@@ -602,9 +922,22 @@ async fn process(
         .metadata()
         .map(|m| catalog::stamp(&m))
         .unwrap_or_default();
-    // Never create a public permission, even for a legacy queued job.
-    let link = drive.link_for(&file_id).await?;
-    if !drive_view_link(&link) {
+    // Verify binary content via a separate fresh Drive GET. A successful upload,
+    // file ID and matching size by themselves are never a deletion authorization.
+    let link = if let Some(expected) = &job.cloud_only_sha256 {
+        // Capture technical metadata before the final provider read.
+        let _ = catalog::inspect(paths, &live, id).await;
+        // The link and checksum must come from the same fresh provider metadata.
+        drive
+            .verify_uploaded_sha256(&file_id, &folder, size, expected)
+            .await?
+    } else {
+        // Never create a public permission, even for a legacy queued job.
+        drive.link_for(&file_id).await?
+    };
+    if !drive_view_link(&link)
+        || (job.cloud_only_sha256.is_some() && !drive_link_matches(&link, &file_id))
+    {
         return Err(anyhow!("Drive returned an unexpected view URL"));
     }
     atomic_write(&paths.local.join("last-link.txt"), link.as_bytes())?;
@@ -616,8 +949,51 @@ async fn process(
         m.saved_at = saved;
         m.folder = job.folder_name.clone();
     })?;
+    if job.cloud_only_sha256.is_some() {
+        // Persist the proof and local metadata BEFORE removing media. A power loss
+        // at any point either leaves staging intact or leaves a durable receipt.
+        job.cleanup_verified = true;
+        save(paths, job)?;
+        // Keep the live settings read guard throughout the synchronous final
+        // hash and handle deletion so a mode change cannot race cleanup.
+        {
+            let current = cfg.borrow();
+            if current.drive.cloud_only
+                && current.drive.auto_upload
+                && current
+                    .drive
+                    .credentials()
+                    .ok()
+                    .as_ref()
+                    .map(|c| c.profile.as_str())
+                    == Some(&job.owner_profile)
+                && job.owner_session.is_some()
+                && job.owner_session == drive.session_id()?
+                && current
+                    .drive
+                    .destination_for_session(job.owner_session.unwrap())
+                    .ok()
+                    .as_deref()
+                    == Some(job.folder.as_str())
+            {
+                remove_verified_staging(paths, job)?;
+                say(
+                    up,
+                    "Saved to Google Drive and verified SHA-256; local staging removed.",
+                );
+            } else {
+                say(up, "Upload verified; storage preference or authorization changed, so staging was kept.");
+            }
+        }
+    }
     job.complete = true;
     save(paths, job)?;
+    if job.cleanup_verified && !job.path.exists() {
+        if live.drive.auto_copy {
+            let _ = clipboard::copy_text(&link);
+        }
+        return Ok(());
+    }
     if live.drive.auto_copy && clipboard::copy_text(&link).is_ok() {
         say(
             up,
@@ -652,6 +1028,28 @@ async fn wait_for_upload_stop(
     }
 }
 
+fn recover_completed_receipts(paths: &Paths, jobs: &[Job]) {
+    for hint in jobs
+        .iter()
+        .filter(|job| !job.complete && job.cleanup_verified)
+    {
+        let Ok(_guard) = QUEUE_LOCK.lock() else {
+            return;
+        };
+        let Ok(active) = ACTIVE.lock() else { return };
+        if active.as_ref().is_some_and(|entry| entry.0 == hint.id) {
+            continue;
+        }
+        // Reload under the claim lock, rather than saving a stale snapshot.
+        let Some(mut job) = read_job(&path_for(paths, hint.id)) else {
+            continue;
+        };
+        if job.id == hint.id && !job.complete {
+            let _ = reconcile_missing_receipt(paths, &mut job);
+        }
+    }
+}
+
 pub async fn work(
     paths: Paths,
     mut cfg: watch::Receiver<Config>,
@@ -663,20 +1061,20 @@ pub async fn work(
             break;
         }
         let current = cfg.borrow().clone();
-        if current.drive.auto_upload || all_jobs(&paths).iter().any(|j| j.manual && !j.complete) {
+        let jobs = all_jobs(&paths);
+        recover_completed_receipts(&paths, &jobs);
+        if current.drive.auto_upload || jobs.iter().any(|j| j.manual && !j.complete) {
             if let Ok((creds, drive)) = client(&current, &paths) {
                 if let Ok(Some(session)) = drive.session_id() {
                     let Ok(drive) = drive.bind_session(session) else {
                         continue;
                     };
-                    for mut job in
-                        due_jobs(&paths, &creds.profile, session, current.drive.auto_upload)
-                            .into_iter()
-                            .take(3)
+                    for hint in due_jobs(&paths, &creds.profile, session, current.drive.auto_upload)
+                        .into_iter()
+                        .take(3)
                     {
                         let live = cfg.borrow().clone();
                         if *stop.borrow()
-                            || (!live.drive.auto_upload && !job.manual)
                             || live
                                 .drive
                                 .credentials()
@@ -687,10 +1085,16 @@ pub async fn work(
                         {
                             break;
                         }
+                        let Ok(Some((mut job, _claim))) = claim_job(
+                            &paths,
+                            hint.id,
+                            &creds.profile,
+                            session,
+                            live.drive.auto_upload,
+                        ) else {
+                            continue;
+                        };
                         say(&up, "Uploading saved clip...");
-                        if let Ok(mut a) = ACTIVE.lock() {
-                            *a = Some((job.id, std::time::Instant::now(), job.state.bytes_done));
-                        }
                         let manual = job.manual;
                         let profile = job.owner_profile.clone();
                         let result = tokio::select! {
@@ -698,9 +1102,6 @@ pub async fn work(
                             _ = wait_for_upload_stop(cfg.clone(), stop.clone(), manual, profile) => None,
                             result = process(&paths, &mut job, &drive, &cfg, &up) => Some(result),
                         };
-                        if let Ok(mut a) = ACTIVE.lock() {
-                            *a = None;
-                        }
                         let Some(result) = result else {
                             // The process may have written a newer durable checkpoint. Do not
                             // overwrite it with the older in-memory job after cancelling a future.
@@ -755,6 +1156,8 @@ mod tests {
             privacy_blocked: false,
             issue: None,
             original_stamp: None,
+            cloud_only_sha256: None,
+            cleanup_verified: false,
             manual: true,
             folder_name: "fixture".into(),
             state: UploadState {
@@ -768,6 +1171,143 @@ mod tests {
             next_attempt: 0,
             complete: false,
         }
+    }
+
+    #[test]
+    #[ignore = "requires native private AppData ACL and DPAPI outside a restricted test sandbox"]
+    fn verified_receipt_deletes_only_exact_new_staging_file() -> Result<()> {
+        let root = crate::ui_ipc::known_local_appdata()?;
+        let fixture = crate::ui_ipc::ensure_private_app_dir(
+            &root,
+            &format!("RustyClip-cloud-test-{}", Uuid::new_v4().simple()),
+        )?;
+        let paths = Paths {
+            config: fixture.join("config.toml"),
+            local: fixture.clone(),
+        };
+        let dir = catalog::staging_dir(&paths)?;
+        let staged = dir.join("fixture.mp4");
+        let historical = fixture.join("historical.mp4");
+        fs::write(&staged, b"synthetic staged bytes")?;
+        fs::write(&historical, b"historical clip")?;
+        let mut job = fake_job(staged.clone());
+        let stamp = clip_stamp(&staged)?;
+        let hash = validate_open_staging(&mut open_staged(&paths, &staged, false)?, &stamp, None)?;
+        job.original_stamp = Some(stamp);
+        job.cloud_only_sha256 = Some(hash);
+        assert!(remove_verified_staging(&paths, &job).is_err());
+        assert!(staged.exists());
+        job.state.file_id = Some("fixture-remote-id".into());
+        job.state.uploaded = true;
+        job.cleanup_verified = true;
+        let mut wrong = job.clone();
+        wrong.path = historical.clone();
+        assert!(remove_verified_staging(&paths, &wrong).is_err());
+        assert!(historical.exists());
+        remove_verified_staging(&paths, &job)?;
+        assert!(!staged.exists());
+        assert_eq!(fs::read(&historical)?, b"historical clip");
+        // Test-created fixture is inspected before removal; no recursive operation.
+        fs::remove_file(historical)?;
+        fs::remove_dir(dir)?;
+        fs::remove_dir(fixture)?;
+        Ok(())
+    }
+
+    #[test]
+    fn missing_grant_is_not_reported_as_waiting_to_upload() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut job = fake_job(temp.path().join("fixture.mp4"));
+        assert_eq!(grant_problem(&job, None), Some(GrantProblem::Missing));
+        let current = (job.owner_profile.clone(), job.owner_session.unwrap());
+        assert_eq!(grant_problem(&job, Some(&current)), None);
+        let different = (job.owner_profile.clone(), Uuid::new_v4());
+        assert_eq!(
+            grant_problem(&job, Some(&different)),
+            Some(GrantProblem::Different)
+        );
+        job.owner_session = None;
+        assert_eq!(grant_problem(&job, None), Some(GrantProblem::Legacy));
+        job.complete = true;
+        assert_eq!(grant_problem(&job, None), None);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_staging_receipt_can_reconcile_only_exact_verified_catalog_link() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().to_owned(),
+        };
+        let staged = temp.path().join("fixture.mp4");
+        let mut job = fake_job(staged.clone());
+        job.state.file_id = Some("fixture-id".into());
+        job.state.uploaded = true;
+        job.cloud_only_sha256 = Some("a".repeat(64));
+        assert!(!missing_verified_receipt(&paths, &job)?);
+        job.cleanup_verified = true;
+        assert!(missing_verified_receipt(&paths, &job).is_err());
+        catalog::update(&paths, "fixture.mp4", |m| {
+            m.uploaded = true;
+            m.drive_file = Some("fixture-id".into());
+            m.link = Some("https://drive.google.com/file/d/other-id/view".into());
+        })?;
+        assert!(missing_verified_receipt(&paths, &job).is_err());
+        catalog::update(&paths, "fixture.mp4", |m| {
+            m.link = Some("https://drive.google.com/file/d/fixture-id/view".into());
+        })?;
+        assert!(missing_verified_receipt(&paths, &job)?);
+        fs::write(&staged, b"still local")?;
+        assert!(!missing_verified_receipt(&paths, &job)?);
+        assert_eq!(fs::read(staged)?, b"still local");
+        Ok(())
+    }
+
+    #[test]
+    fn retry_state_changes_are_revalidated_before_claim() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut job = fake_job(temp.path().join("fixture.mp4"));
+        let session = job.owner_session.unwrap();
+        assert!(eligible(&job, &job.owner_profile, session, false, 100));
+        job.manual = false;
+        assert!(!eligible(&job, &job.owner_profile, session, false, 100));
+        job.next_attempt = 200;
+        assert!(!eligible(&job, &job.owner_profile, session, true, 100));
+        job.next_attempt = 0;
+        job.complete = true;
+        assert!(!eligible(&job, &job.owner_profile, session, true, 100));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_job_has_no_cloud_cleanup_authority() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("historical.mp4");
+        fs::write(&path, b"fixture never uploaded")?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().to_owned(),
+        };
+        let job = fake_job(path.clone());
+        assert!(remove_verified_staging(&paths, &job).is_err());
+        assert_eq!(fs::read(path)?, b"fixture never uploaded");
+        Ok(())
+    }
+
+    #[test]
+    fn staging_hash_rejects_modified_bytes_even_if_metadata_matches() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("staging.mp4");
+        fs::write(&path, b"fixture")?;
+        let stamp = clip_stamp(&path)?;
+        let mut file = fs::File::open(&path)?;
+        let actual = validate_open_staging(&mut file, &stamp, None)?;
+        assert_eq!(actual.len(), 64);
+        let mut file = fs::File::open(&path)?;
+        assert!(validate_open_staging(&mut file, &stamp, Some(&"0".repeat(64))).is_err());
+        assert_eq!(fs::read(path)?, b"fixture");
+        Ok(())
     }
 
     #[test]
@@ -815,6 +1355,20 @@ mod tests {
     }
 
     #[test]
+    fn queue_deduplicates_same_file_with_path_aliases() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub)?;
+        let clip = dir.path().join("same.mp4");
+        let different = dir.path().join("other.mp4");
+        fs::write(&clip, b"fixture")?;
+        fs::write(&different, b"fixture")?;
+        assert!(same_local_clip(&clip, &sub.join("..").join("same.mp4")));
+        assert!(!same_local_clip(&clip, &different));
+        Ok(())
+    }
+
+    #[test]
     fn bounded_backoff() {
         assert_eq!(retry_seconds(1), 16);
         assert_eq!(retry_seconds(u32::MAX), 900);
@@ -823,6 +1377,14 @@ mod tests {
     fn validates_open_link() {
         assert!(drive_view_link(
             "https://drive.google.com/file/d/abc/view?usp=sharing"
+        ));
+        assert!(drive_link_matches(
+            "https://drive.google.com/file/d/abc/view?usp=sharing",
+            "abc"
+        ));
+        assert!(!drive_link_matches(
+            "https://drive.google.com/file/d/other/view",
+            "abc"
         ));
         assert!(!drive_view_link(
             "https://drive.google.com.evil.example/file/d/abc/view"

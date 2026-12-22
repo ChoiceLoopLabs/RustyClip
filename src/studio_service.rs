@@ -97,8 +97,11 @@ fn json_status(
             .as_ref()
             .map(|l| l.auth_message.clone())
             .unwrap_or_default(),
+        drive_auth_epoch: live.as_ref().map(|l| l.auth_epoch).unwrap_or_default(),
         clips,
         uploads: items.into_iter().map(|(_, r)| r).collect(),
+        catalog_truncated: false,
+        state_error: None,
         settings: cfg.ui_settings(),
     }
 }
@@ -137,6 +140,7 @@ async fn folders(
     query: String,
     page_token: Option<String>,
     create: Option<String>,
+    auth_epoch: u64,
     b: Arc<Bridge>,
 ) {
     let append = page_token.is_some();
@@ -154,6 +158,7 @@ async fn folders(
     .await;
     let result = match page {
         Ok(a) => FolderPage {
+            auth_epoch,
             parent,
             query,
             folders: a
@@ -169,6 +174,7 @@ async fn folders(
             append,
         },
         Err(e) => FolderPage {
+            auth_epoch,
             parent,
             query,
             folders: Vec::new(),
@@ -199,20 +205,19 @@ async fn select_folder(
         let (keys, client) = queue::client(&cfg, &paths)?;
         let session = client.session_id()?.context("Connect Drive first.")?;
         let metadata = drive_folders::folder_metadata(&client, &requested).await?;
-        if b.live.lock().is_ok_and(|l| l.auth_busy)
-            || paths.load()?.drive.credentials()?.profile != keys.profile
+        if paths.load()?.drive.credentials()?.profile != keys.profile
             || client.session_id()? != Some(session)
         {
             bail!("Google Drive authorization changed. Select the destination again.");
         }
         paths.save_destination(&metadata.id, &metadata.name, session)?;
         let _ = tx.send(Action::Reload);
-        say(&b, "Drive destination updated.");
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    if let Err(e) = result {
-        say(&b, clean_error(e))
+    match result {
+        Ok(()) => b.finish_auth("Drive destination updated."),
+        Err(e) => b.finish_auth(&clean_error(e)),
     }
 }
 
@@ -436,8 +441,13 @@ pub async fn work(
                         let t = tx.clone();
                         if let Err(error) = crate::config::developer_oauth_import_allowed() {
                             Err(error)
+                        } else if !bridge.capture_allows_auth() {
+                            Err(anyhow!(
+                                "Pause the replay buffer before opening Google Drive setup."
+                            ))
                         } else if !bridge.begin_auth(
                             false,
+                            true,
                             "Select the Desktop OAuth JSON downloaded from Google.",
                         ) {
                             Err(anyhow!("Drive setup is already open."))
@@ -495,9 +505,9 @@ pub async fn work(
                         })
                     }
                     UiCommand::OpenClipLocation(id) => catalog::local_file(&paths, &current, &id)
-                        .and_then(|_clip| {
-                            open::that_detached(paths.clips(&current))
-                                .context("Could not open the clips folder.")
+                        .and_then(|clip| {
+                            let parent = clip.parent().context("Missing clip folder.")?;
+                            open::that_detached(parent).context("Could not open the clips folder.")
                         }),
                     UiCommand::ExportClip(id) => {
                         let p = paths.clone();
@@ -580,7 +590,13 @@ pub async fn work(
                         Err(anyhow!("Wait for Drive setup to finish."))
                     }
                     UiCommand::QueueClip(id) => catalog::local_file(&paths, &current, &id)
-                        .and_then(|p| queue::enqueue_manual(&paths, &current, p))
+                        .and_then(|p| {
+                            if queue::retry_for_clip(&paths, &id)? {
+                                Ok(true)
+                            } else {
+                                queue::enqueue_manual(&paths, &current, p)
+                            }
+                        })
                         .map(|new| {
                             dirty = true;
                             say(
@@ -645,6 +661,9 @@ pub async fn work(
                             Err(_) => Err(anyhow!("Another selection is already open.")),
                         }
                     }
+                    UiCommand::SaveHotkey(hotkey) => tx
+                        .send(Action::ApplyHotkey(hotkey))
+                        .map_err(|_| anyhow!("Recorder is closing.")),
                     UiCommand::SaveSettings(next) => tx
                         .send(Action::ApplyStudio(next))
                         .map_err(|_| anyhow!("Recorder is closing.")),
@@ -669,12 +688,14 @@ pub async fn work(
                             Ok(permit) => {
                                 tokio::spawn(async move {
                                     let _g = permit;
-                                    folders(p, c, parent, query, page_token, None, b).await;
+                                    folders(p, c, parent, query, page_token, None, auth_epoch, b)
+                                        .await;
                                 });
                                 Ok(())
                             }
                             Err(_) => {
                                 bridge.event(&AppEvent::Folders(FolderPage {
+                                    auth_epoch,
                                     parent,
                                     query,
                                     append: page_token.is_some(),
@@ -693,12 +714,23 @@ pub async fn work(
                             Ok(permit) => {
                                 tokio::spawn(async move {
                                     let _g = permit;
-                                    folders(p, c, parent, String::new(), None, Some(name), b).await;
+                                    folders(
+                                        p,
+                                        c,
+                                        parent,
+                                        String::new(),
+                                        None,
+                                        Some(name),
+                                        auth_epoch,
+                                        b,
+                                    )
+                                    .await;
                                 });
                                 Ok(())
                             }
                             Err(_) => {
                                 bridge.event(&AppEvent::Folders(FolderPage {
+                                    auth_epoch,
                                     parent,
                                     error: Some("Drive is busy; try again shortly.".into()),
                                     ..FolderPage::default()
@@ -713,11 +745,15 @@ pub async fn work(
                         let b = bridge.clone();
                         let t = tx.clone();
                         if let Ok(permit) = drive_ops.clone().try_acquire_owned() {
-                            tokio::spawn(async move {
-                                let _g = permit;
-                                select_folder(p, c, input, t, b).await;
-                            });
-                            Ok(())
+                            if !bridge.begin_auth(false, false, "Verifying Drive destination.") {
+                                Err(anyhow!("Wait until your clip or Drive setup finishes."))
+                            } else {
+                                tokio::spawn(async move {
+                                    let _g = permit;
+                                    select_folder(p, c, input, t, b).await;
+                                });
+                                Ok(())
+                            }
                         } else {
                             Err(anyhow!("Drive is busy; try again shortly."))
                         }

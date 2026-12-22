@@ -78,11 +78,25 @@ pub async fn trim(paths: Paths, cfg: Config, id: String, start: u64, end: u64) -
             "-1",
             "-map_chapters",
             "-1",
-            "-movflags",
-            "+faststart",
-            "-f",
-            "mp4",
-        ])
+        ]);
+    // Strip arbitrary imported tags, but retain the recognized recording track
+    // labels so a trim does not turn a System audio/Microphone pair into two
+    // indistinguishable generic tracks.
+    if let Some(tracks) = &old.audio_tracks {
+        for (index, track) in tracks.iter().enumerate() {
+            if matches!(
+                track.name.as_str(),
+                "System audio" | "Microphone" | "Mixed (System + Mic)"
+            ) {
+                ffmpeg.args([
+                    format!("-metadata:s:a:{index}"),
+                    format!("handler_name={}", track.name),
+                ]);
+            }
+        }
+    }
+    ffmpeg
+        .args(["-movflags", "+faststart", "-f", "mp4"])
         .arg(temporary.path())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -317,6 +331,10 @@ mod generated_media_integration {
                 "aac",
                 "-b:a",
                 "128k",
+                "-metadata:s:a:0",
+                "handler_name=System audio",
+                "-metadata:s:a:1",
+                "handler_name=Microphone",
                 "-t",
                 "4",
                 "-movflags",
@@ -350,6 +368,14 @@ mod generated_media_integration {
         assert_eq!(trimmed_meta.codec, "h264");
         assert_eq!((trimmed_meta.width, trimmed_meta.height), (320, 180));
         assert_eq!(trimmed_meta.audio_tracks.as_ref().map(Vec::len), Some(2));
+        let labels = trimmed_meta
+            .audio_tracks
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["System audio", "Microphone"]);
         assert!(trimmed_meta
             .audio_tracks
             .as_ref()

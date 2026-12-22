@@ -1,0 +1,2 @@
+# Preserve byte-exact upstream license notices used by the release audit.
+docs/release-notices/** -text

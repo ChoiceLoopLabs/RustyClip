@@ -46,6 +46,7 @@ pub enum Action {
     ShowStudio,
     ShowLegacy,
     ApplyStudio(SettingsData),
+    ApplyHotkey(String),
 }
 
 #[derive(Debug)]
@@ -431,9 +432,29 @@ pub fn run_with_studio(
                     }
                 }
                 Ok(Update::CheckHotkey(request, ack)) => {
+                    let previous = current;
                     let result =
                         swap_hotkey(&manager, &mut current, &request).map_err(|e| e.to_string());
-                    if result.is_ok() {
+                    let applied = result.is_ok();
+                    // A confirmation timeout must not leave the tray bound to a
+                    // shortcut the settings worker will never persist.
+                    if ack.send(result).is_err() && applied {
+                        if let Some(old) = previous {
+                            if let Err(error) =
+                                swap_hotkey(&manager, &mut current, &old.to_string())
+                            {
+                                hotkey_feedback(error, current, &action_tx, &tray, &status);
+                            }
+                        } else if let Some(new) = current {
+                            if manager.unregister(new).is_ok() {
+                                current = None;
+                            }
+                        }
+                    }
+                    if applied
+                        && current
+                            .is_some_and(|key| request.trim().parse::<HotKey>().ok() == Some(key))
+                    {
                         clip.set_text(format!("Save replay ({})", menu_label(request.trim(), 48)));
                         if let Some(d) = &dashboard {
                             d.hotkey(request.trim());
@@ -444,7 +465,6 @@ pub fn run_with_studio(
                             }
                         }
                     }
-                    let _ = ack.send(result);
                 }
                 Ok(Update::Hotkey(request)) => {
                     match swap_hotkey(&manager, &mut current, &request) {

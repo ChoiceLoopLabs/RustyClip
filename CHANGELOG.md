@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.11.5 - Verified local-first beta (pre-release)
+
+- Play an optional short sound after successful replay saves; configurable in Settings > System. Includes all 0.11.1–0.11.4 improvements below.
+- 171 default Rust tests passed (zero failures; 17 opt-in tests excluded). Windows native playback, live global hotkey replacement/conflict/restart, synthetic replay save and one accepted sound submission verified. Public OAuth, long-running and broad hardware testing remain outstanding.
+
+## 0.11.4 - Private playback and shortcut repair (unpublished)
+
+- Normalize validated local Windows drive paths before native media playback; show specific Windows playback errors.
+- Apply recorded clipping shortcuts directly to the live global hotkey and persist the registered shortcut independently of unrelated recording settings.
+- Hide repetitive recorder status from the header and game banner; retain the Actions menu and system tray controls.
+- Add an explicit System setting to start the replay buffer on app launch, while fresh profiles remain paused until enabled by the user.
+
+## 0.11.3 - Private full-app regression candidate (unpublished)
+
+- Move frozen replay export, validation and upload enqueue off the capture-control worker; bound clip admission and prevent conflicting configuration and Google destination changes while a clip is saving.
+- Repair failed/disconnected upload status, serialize queue retry claims, and reconcile verified cleanup receipts without requiring network access or deleting additional files.
+- Clear the previous Drive route before replacing a developer OAuth client, even if credential replacement fails.
+- Bound native dashboard IPC snapshots with explicit truncation/error feedback, reject outdated Drive folder pages after account changes, and prevent deletion controls for unfinished uploads.
+- Keep native player controls usable when resized and report failed external-player launches without pausing playback.
+
+## 0.11.2 - Private Drive-only storage candidate (unpublished)
+
+- Optional Google Drive-only storage for newly captured clips, using private temporary staging. The app removes staged MP4s only after checking the exact uploaded binary SHA-256, byte length, file ID, folder, and non-trash status against a fresh Drive response.
+- Preserve unverified, interrupted, failed or changed local media; retain metadata and a Drive view link after verified cleanup. Existing local clips are never automatically moved or deleted.
+- Use a sealed queue checkpoint and an exclusive, verified Windows file handle for cleanup, including restart recovery. Public production OAuth provisioning remains outstanding.
+
+## 0.11.1 - Debug and reliability candidate (unpublished)
+
+- Handle rolling segment retirement/rename races without falsely stopping capture; bound playlist reads.
+- Reject invalid Windows clip IDs, reparse-point files and oversized metadata; retain recognized system/microphone track labels during trim; handle native playback shutdown and message-loop errors.
+- Persist cleared capture crop offsets; preserve valid settings on media-directory lookup errors; bound config and OAuth file reads.
+- Require confirmed capture quiescence for Google sign-in and import; prevent overlapping pause/resume transitions.
+- Recover from disconnected dashboard and thumbnail-worker failures; clear stale indicators and reconcile settings edit conflicts.
+- Bound resumable upload attempts and Drive folder pagination; deduplicate equivalent local paths; clarify stable updater behavior for newer prerelease builds.
+
+This revision is a local maintenance candidate. Production OAuth provisioning, audible audio/synchronization, broader GPU compatibility and extended runtime stability remain outstanding. Integrated formatting, all-target check, clippy and optimized build succeeded. 148 normal tests passed, zero failed; seven selected integration fixtures passed, including generated Intel QSV/software replay exports, audio meter/track-label and malformed-media validation, and private-directory ACL checks. Six archive-audit tests passed. These fixtures did not record a real desktop, microphone, or live audio.
+
 ## 0.11.0 - Verified local-first beta (pre-release)
 
 ### Added or improved in the integration source

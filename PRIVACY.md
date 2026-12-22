@@ -1,6 +1,6 @@
 # RustyClip privacy notice
 
-**RustyClip is local-first.** No account is needed to record clips. This notice describes the desktop application, including optional network features. The 0.11.0 local-first beta is a pre-release. Public Google Drive sign-in is not enabled. The project is distributed by ChoiceLoopLabs; public support information is listed on the project's [privacy page](docs/privacy.html).
+**RustyClip is local-first.** No account is needed to record clips. This notice describes the desktop application, including optional network features. The 0.11.5 local-first beta is a pre-release. Public Google Drive sign-in is not enabled. The project is distributed by ChoiceLoopLabs; public support information is listed on the project's [privacy page](docs/privacy.html).
 
 ## What recording means
 
@@ -12,7 +12,7 @@ Windows playback audio may include all supported active outputs or an output you
 
 - Local rolling video/audio segments, exported MP4s, clip labels and technical metadata, thumbnails and sampled preview frames, game labels, local artwork overrides and cache files.
 - Your recorder preferences, local paths and chosen device configuration. Game recognition uses foreground executable identity and selected local launcher/package metadata, not process memory injection. An optional local mapping file may contain executable paths, but recognition does not publish those paths.
-- Local diagnostics and upload queue information. Log and profile files may still contain operational details or paths; inspect them before sharing. Local recordings are not automatically deleted merely because they are old. Use app controls or Windows file management deliberately when removing exports.
+- Local diagnostics and upload queue information. Log and profile files may still contain operational details or paths; inspect them before sharing. Local recordings are not automatically deleted merely because they are old. In authorized private/developer testing, optional Google Drive-only storage stages new clips privately and removes only those new media files after matching provider SHA-256, size, file identity, and destination checks. Unverified or failed uploads remain local; existing recordings are never removed by this setting. Metadata and Drive view links can remain local, and the rolling buffer always uses temporary local storage. Use app controls or Windows file management deliberately when removing other exports.
 
 Settings normally live in the current Windows user's AppData profile (`RimfallClip` compatibility folder). Portable development profiles may use an explicit local override. Authorization and dashboard IPC use private OS-known per-user storage. The normal public package does not include personal profiles, recordings, saved Google tokens, cached artwork, or logs. Other people with access to your Windows session or local recording folder may be able to access local files. Recordings are not encrypted by default; use your operating system's appropriate storage/access protections if sensitive.
 
