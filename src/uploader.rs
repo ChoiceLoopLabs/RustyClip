@@ -776,11 +776,12 @@ impl DriveClient {
             "Previously uploaded Drive clip is no longer accessible; local copy was kept."
         );
         let mut attempt = 0;
+        let mut last_issue = UploadIssue::Offline;
         let mut need_probe = state.session_url.is_some();
         let mut next = 0;
         loop {
             if attempt >= MAX_ATTEMPTS {
-                bail!("Drive upload retry limit reached. The local clip is still queued.");
+                return Err(last_issue.into());
             }
             let session = if let Some(session) = &state.session_url {
                 self.session(session)?
@@ -794,6 +795,7 @@ impl DriveClient {
                     Ok(r) => r,
                     Err(SendFailure::Auth(error)) => return Err(error),
                     Err(SendFailure::Transport(_)) => {
+                        last_issue = UploadIssue::Offline;
                         backoff(attempt, None).await;
                         attempt += 1;
                         continue;
@@ -812,9 +814,20 @@ impl DriveClient {
                     );
                 }
                 if retryable(response.status()) {
+                    last_issue = classify_drive_reason(response.status(), &[])
+                        .unwrap_or(UploadIssue::Offline);
                     backoff(attempt, retry_after(&response)).await;
                     attempt += 1;
                     continue;
+                }
+                if matches!(
+                    response.status(),
+                    StatusCode::FORBIDDEN | StatusCode::INSUFFICIENT_STORAGE
+                ) {
+                    return Err(upload_issue(response)
+                        .await
+                        .unwrap_or(UploadIssue::Permission)
+                        .into());
                 }
                 let response = checked(response, "start a resumable upload")?;
                 let url = response
@@ -859,6 +872,7 @@ impl DriveClient {
                 Ok(r) => r,
                 Err(SendFailure::Auth(error)) => return Err(error),
                 Err(SendFailure::Transport(_)) => {
+                    last_issue = UploadIssue::Offline;
                     need_probe = true;
                     backoff(attempt, None).await;
                     attempt += 1;
@@ -915,9 +929,19 @@ impl DriveClient {
                 checkpoint(state)?;
                 attempt += 1;
             } else if retryable(status) {
+                last_issue = classify_drive_reason(status, &[]).unwrap_or(UploadIssue::Offline);
                 need_probe = true;
                 backoff(attempt, retry_after(&response)).await;
                 attempt += 1;
+            } else if matches!(
+                status,
+                StatusCode::FORBIDDEN | StatusCode::INSUFFICIENT_STORAGE
+            ) {
+                // Quota/rate/permission failures must not discard a resumable checkpoint.
+                return Err(upload_issue(response)
+                    .await
+                    .unwrap_or(UploadIssue::Permission)
+                    .into());
             } else {
                 // Invalidate sessions rejected by Drive; future queued runs start a new one.
                 if status.is_client_error() {
@@ -1106,6 +1130,77 @@ fn range_offset(range: Option<&str>, len: u64) -> Result<u64> {
         "Drive acknowledged more data than the clip contains."
     );
     Ok(end + 1)
+}
+
+/// Safe, actionable provider failures. Never retain or display Google's arbitrary response body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum UploadIssue {
+    StorageQuota,
+    RateLimited,
+    Permission,
+    Offline,
+    LocalChanged,
+}
+impl std::fmt::Display for UploadIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::StorageQuota => "Google Drive storage is full. Free space, then retry; the clip is still local.",
+            Self::RateLimited => "Google Drive is temporarily rate-limiting uploads. The clip remains queued.",
+            Self::Permission => "Google Drive denied upload access. Check account and folder permissions; the clip is still local.",
+            Self::Offline => "Google Drive is temporarily unreachable or did not complete the request. The clip remains queued locally.",
+            Self::LocalChanged => "The queued local clip changed. Further upload stopped; review any remote copy and restore the original before retrying.",
+        })
+    }
+}
+impl std::error::Error for UploadIssue {}
+
+fn classify_drive_reason(status: StatusCode, reasons: &[&str]) -> Option<UploadIssue> {
+    if matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::INSUFFICIENT_STORAGE
+    ) && (status == StatusCode::INSUFFICIENT_STORAGE
+        || reasons.contains(&"storageQuotaExceeded"))
+    {
+        Some(UploadIssue::StorageQuota)
+    } else if status == StatusCode::TOO_MANY_REQUESTS
+        || reasons.iter().any(|r| {
+            matches!(
+                *r,
+                "rateLimitExceeded" | "userRateLimitExceeded" | "dailyLimitExceeded"
+            )
+        })
+    {
+        Some(UploadIssue::RateLimited)
+    } else if status == StatusCode::FORBIDDEN {
+        Some(UploadIssue::Permission)
+    } else {
+        None
+    }
+}
+
+/// Bound provider error reads and classify only known machine-readable reason codes.
+async fn upload_issue(mut response: Response) -> Option<UploadIssue> {
+    let status = response.status();
+    if status != StatusCode::FORBIDDEN {
+        return classify_drive_reason(status, &[]);
+    }
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if chunk.len() > (64 * 1024usize).saturating_sub(body.len()) {
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let reasons: Vec<&str> = json
+        .pointer("/error/errors")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.get("reason").and_then(|v| v.as_str()))
+        .take(32)
+        .collect();
+    classify_drive_reason(status, &reasons)
 }
 
 fn retryable(status: StatusCode) -> bool {
@@ -1702,4 +1797,25 @@ mod smooth_auth_tests {
             assert!(!text.contains("abc123"));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn drive_error_reasons_are_typed_and_never_echo_provider_messages() {
+    assert_eq!(
+        classify_drive_reason(StatusCode::FORBIDDEN, &["storageQuotaExceeded"]),
+        Some(UploadIssue::StorageQuota)
+    );
+    assert_eq!(
+        classify_drive_reason(StatusCode::FORBIDDEN, &["userRateLimitExceeded"]),
+        Some(UploadIssue::RateLimited)
+    );
+    assert_eq!(
+        classify_drive_reason(StatusCode::FORBIDDEN, &["unknown-private-provider-reason"]),
+        Some(UploadIssue::Permission)
+    );
+    assert_eq!(
+        classify_drive_reason(StatusCode::TOO_MANY_REQUESTS, &[]),
+        Some(UploadIssue::RateLimited)
+    );
 }

@@ -1,0 +1,9 @@
+# Detected game window suggestion (MVP)
+
+Settings > Recorder > Detected game offers **Use detected game window** for a confirmed, non-minimized Windows game. Launch a recognized game, then switch to RustyClip while the game window remains visible. The hint lasts up to 90 seconds from the last confirmed foreground observation and is invalidated when the game window closes, minimizes, or another recognized game needs confirmation.
+
+Before the user's click, the private tray memory holds only the owned process/window identity and safe game metadata; the dashboard snapshot receives a safe game label and request ID, not native window title, executable path, HWND or PID. On the explicit click only, the tray reads the exact native title and executable basename, then the existing recorder resolver must uniquely resolve the same visible HWND/PID. Selection fails closed if stale or ambiguous. The result stages only the capture source fields; settings and recordings otherwise remain untouched. Review the fields and click Save settings to apply the existing manual window-capture configuration.
+
+This is an assisted target selection, not automatic game-switching capture. The existing GDI window capture path remains unchanged and cannot promise visible rendering of exclusive fullscreen or obscured windows, capture while a game is minimized, or uninterrupted buffering through resolution changes. It never silently falls back to monitor capture for a manually selected window. Alt+Tab does not auto-reload or destroy the replay buffer. A user-configured monitor capture remains a distinct explicit choice. Exact selected titles are part of the manual settings only after the user chooses the title and saves.
+
+Tests added: safe snapshot hint shape and capture-source-only settings staging. Integrated Windows Rust tests passed; the actual one-click game-window workflow remains pending runtime QA.

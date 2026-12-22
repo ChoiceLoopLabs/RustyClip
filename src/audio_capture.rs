@@ -44,6 +44,8 @@ pub struct AudioBridge {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     level: Arc<AtomicU32>,
+    active_outputs: Arc<AtomicU32>,
+    limited: Arc<AtomicBool>,
 }
 impl AudioBridge {
     pub fn spawn(
@@ -56,6 +58,10 @@ impl AudioBridge {
         let flag = Arc::clone(&stop);
         let level = Arc::new(AtomicU32::new(f32::NAN.to_bits()));
         let meter = Arc::clone(&level);
+        let active_outputs = Arc::new(AtomicU32::new(0));
+        let active = Arc::clone(&active_outputs);
+        let limited = Arc::new(AtomicBool::new(false));
+        let limited_flag = Arc::clone(&limited);
         let worker = thread::Builder::new()
             .name("system-audio".into())
             .spawn(move || {
@@ -64,6 +70,8 @@ impl AudioBridge {
                     &flag,
                     volume,
                     &meter,
+                    &active,
+                    &limited_flag,
                     device_id.as_deref(),
                     all_outputs,
                 ) {
@@ -72,17 +80,28 @@ impl AudioBridge {
                     }
                 }
                 meter.store(f32::NAN.to_bits(), Ordering::Relaxed);
+                active.store(0, Ordering::Relaxed);
+                limited_flag.store(false, Ordering::Relaxed);
             })
             .context("start native loopback worker")?;
         Ok(Self {
             stop,
             worker: Some(worker),
             level,
+            active_outputs,
+            limited,
         })
     }
     pub fn peak(&self) -> Option<f32> {
         let value = f32::from_bits(self.level.load(Ordering::Relaxed));
         value.is_finite().then_some(value)
+    }
+    /// Number of actually opened render endpoint streams, not enumeration count.
+    pub fn active_outputs(&self) -> u32 {
+        self.active_outputs.load(Ordering::Relaxed)
+    }
+    pub fn output_limit_reached(&self) -> bool {
+        self.limited.load(Ordering::Relaxed)
     }
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
@@ -515,24 +534,68 @@ fn desired_outputs(
     Ok((selected, limited || count > MAX_ENUMERATED_OUTPUTS))
 }
 
+/// A failed capture clock must never guess timestamps or open another device.
+/// Keep the FFmpeg PCM input alive using neutral silence paced by the worker's
+/// monotonic timer. The caller reports the meter unavailable; no audio is read.
+fn silence_only(mut out: impl Write, stop: &AtomicBool) -> Result<()> {
+    let start = Instant::now();
+    let block = [0u8; BLOCK_FRAMES * FRAME_BYTES];
+    let mut sent = 0u64;
+    while !stop.load(Ordering::Acquire) {
+        let due = (start.elapsed().as_nanos().saturating_mul(RATE as u128) / 1_000_000_000)
+            .min(u64::MAX as u128) as u64;
+        while sent.saturating_add(BLOCK_FRAMES as u64) <= due && !stop.load(Ordering::Acquire) {
+            out.write_all(&block)?;
+            sent += BLOCK_FRAMES as u64;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+/// Acquire the COM apartment and enumerator lazily on the same worker. A transient
+/// audio-service/init failure is retried in the regular bounded discovery cadence;
+/// keep the existing audio timeline and emit silence meanwhile.
+fn ensure_enumerator(
+    apartment: &mut Option<ComApartment>,
+    enumerate: &mut Option<IMMDeviceEnumerator>,
+) -> Result<()> {
+    if apartment.is_none() {
+        *apartment = Some(ComApartment::init()?);
+    }
+    if enumerate.is_none() {
+        // SAFETY: this dedicated thread owns the initialized COM apartment.
+        *enumerate = Some(unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? });
+    }
+    Ok(())
+}
+
 fn run(
     mut out: impl Write,
     stop: &AtomicBool,
     volume: f32,
     meter: &AtomicU32,
+    active_outputs: &AtomicU32,
+    limited_flag: &AtomicBool,
     device_id: Option<&str>,
     all_outputs: bool,
 ) -> Result<()> {
-    let _apartment = ComApartment::init()?;
-    // SAFETY: dedicated COM worker and typed interface.
-    let enumerate: IMMDeviceEnumerator =
-        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+    // Set up the timeline before any COM/device operation, so even a failed
+    // Windows audio service cannot terminate an otherwise good video recording.
     let mut frequency = 0i64;
-    unsafe {
-        QueryPerformanceFrequency(&mut frequency)?;
-    }
-    ensure!(frequency > 0, "invalid audio clock frequency");
-    let epoch = clock(frequency)?;
+    let epoch = match unsafe { QueryPerformanceFrequency(&mut frequency) }
+        .map_err(anyhow::Error::from)
+        .and_then(|_| clock(frequency))
+    {
+        Ok(epoch) => epoch,
+        Err(error) => {
+            warn!(%error, "audio clock unavailable; keeping video with silent playback track");
+            return silence_only(out, stop);
+        }
+    };
+    // Reverse drop order releases endpoint clients and enumerator before apartment.
+    let mut apartment: Option<ComApartment> = None;
+    let mut enumerate: Option<IMMDeviceEnumerator> = None;
     let mut mixer = Mixer::new();
     let mut block = [0u8; BLOCK_FRAMES * FRAME_BYTES];
     let mut tracks: Vec<ActiveTrack> = Vec::new();
@@ -543,12 +606,17 @@ fn run(
     while !stop.load(Ordering::Acquire) {
         if Instant::now() >= next_scan {
             next_scan = Instant::now() + Duration::from_secs(2);
-            match desired_outputs(&enumerate, device_id, all_outputs) {
+            let desired = ensure_enumerator(&mut apartment, &mut enumerate).and_then(|_| {
+                let enumerate = enumerate.as_ref().context("missing audio enumerator")?;
+                desired_outputs(enumerate, device_id, all_outputs)
+            });
+            match desired {
                 Ok((desired, capped)) => {
                     if capped && !limited {
                         warn!(max_outputs = MAX_OUTPUTS, "too many active playback outputs; default and bounded subset will be captured");
                     }
                     limited = capped;
+                    limited_flag.store(capped, Ordering::Relaxed);
                     // Drop removed devices and their unconsumed samples before adding
                     // new ones. Never keep a prior endpoint when following a new default.
                     tracks.retain(|track| desired.iter().any(|(id, _)| id == &track.endpoint.id));
@@ -582,6 +650,12 @@ fn run(
                     // In any mode, a failed discovery does not retain a stale or
                     // unintended endpoint. Keep the clock and retry the same choice.
                     tracks.clear();
+                    // Recreate the enumerator on next scan (e.g. audio service restart).
+                    enumerate = None;
+                    limited = false;
+                    limited_flag.store(false, Ordering::Relaxed);
+                    active_outputs.store(0, Ordering::Relaxed);
+                    meter.store(f32::NAN.to_bits(), Ordering::Relaxed);
                     if !unavailable {
                         warn!(%error, "configured playback output unavailable; using silence until it recovers");
                     }
@@ -589,7 +663,17 @@ fn run(
                 }
             }
         }
-        let now = clock(frequency)?;
+        let now = match clock(frequency) {
+            Ok(now) => now,
+            Err(error) => {
+                warn!(%error, "audio clock lost; keeping video with silent playback track");
+                tracks.clear();
+                active_outputs.store(0, Ordering::Relaxed);
+                limited_flag.store(false, Ordering::Relaxed);
+                meter.store(f32::NAN.to_bits(), Ordering::Relaxed);
+                return silence_only(out, stop);
+            }
+        };
         tracks.retain_mut(|track| {
             if let Err(error) = track.endpoint.drain(&mut track.timeline, epoch, now) {
                 if !unavailable {
@@ -602,6 +686,10 @@ fn run(
                 true
             }
         });
+        active_outputs.store(tracks.len() as u32, Ordering::Relaxed);
+        if tracks.is_empty() {
+            meter.store(f32::NAN.to_bits(), Ordering::Relaxed);
+        }
         // Emit at the system clock rate with a 100ms reorder window, including
         // silence when devices are idle, unavailable, or switched.
         let due = now.saturating_sub(epoch) * RATE / 10_000_000;
@@ -625,6 +713,34 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failure_silence_path_keeps_pcm_alive_without_capturing_any_audio() {
+        struct Sink<'a> {
+            stop: &'a AtomicBool,
+            blocks: usize,
+        }
+        impl Write for Sink<'_> {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                assert_eq!(data.len(), BLOCK_FRAMES * FRAME_BYTES);
+                assert!(data.iter().all(|byte| *byte == 0));
+                self.blocks += 1;
+                if self.blocks >= 3 {
+                    self.stop.store(true, Ordering::Release);
+                }
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let stop = AtomicBool::new(false);
+        let mut sink = Sink {
+            stop: &stop,
+            blocks: 0,
+        };
+        silence_only(&mut sink, &stop).unwrap();
+        assert_eq!(sink.blocks, 3);
+    }
     #[test]
     fn explicit_output_never_falls_back_to_default() {
         let unavailable = select_output::<u32>(
@@ -761,6 +877,80 @@ mod tests {
             1
         );
     }
+    #[test]
+    #[ignore = "explicitly authorized neutral audio-only tone; private audio closed; no screen/mic"]
+    fn controlled_default_and_all_loopback_fixture() -> Result<()> {
+        use std::sync::Mutex;
+        ensure!(
+            std::env::var("RUSTYCLIP_TEST_ALL_LOOPBACK").as_deref() == Ok("1"),
+            "explicit authorization for generated tone and playback-only capture required"
+        );
+        #[derive(Default)]
+        struct Measurements {
+            frames: u64,
+            energy: [f64; 2],
+            in_phase: [f64; 2],
+            quadrature: [f64; 2],
+            peak: f64,
+        }
+        #[derive(Default, Clone)]
+        struct MeterSink(Arc<Mutex<Measurements>>);
+        impl Write for MeterSink {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                let mut m = self
+                    .0
+                    .lock()
+                    .map_err(|_| std::io::Error::other("fixture measurement lock unavailable"))?;
+                for frame in data.chunks_exact(FRAME_BYTES) {
+                    let phase = m.frames as f64 * 440.0 * std::f64::consts::TAU / RATE as f64;
+                    for channel in 0..2 {
+                        let offset = channel * 4;
+                        let sample =
+                            f32::from_le_bytes(frame[offset..offset + 4].try_into().unwrap())
+                                as f64;
+                        m.energy[channel] += sample * sample;
+                        m.in_phase[channel] += sample * phase.cos();
+                        m.quadrature[channel] += sample * phase.sin();
+                        m.peak = m.peak.max(sample.abs());
+                    }
+                    m.frames += 1;
+                }
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut passes = [false; 2];
+        for (index, all) in [false, true].into_iter().enumerate() {
+            let sink = MeterSink::default();
+            let mut worker = AudioBridge::spawn(sink.clone(), 1.0, None, all)?;
+            thread::sleep(Duration::from_secs(3));
+            let endpoints = worker.active_outputs();
+            let live_peak = worker.peak();
+            worker.join();
+            let m = sink
+                .0
+                .lock()
+                .map_err(|_| anyhow::anyhow!("fixture measurement lock unavailable"))?;
+            let n = (m.frames.max(1)) as f64;
+            let rms = ((m.energy[0] + m.energy[1]) / (2.0 * n)).sqrt();
+            let amplitude = (0..2)
+                .map(|i| 2.0 * m.in_phase[i].hypot(m.quadrature[i]) / n)
+                .fold(0.0f64, f64::max);
+            eprintln!("{} outputs={} frames={} RMS={:.7} measured_peak={:.7} live_peak={:?} tone440={:.7}", if all {"all"} else {"default"}, endpoints,m.frames,rms,m.peak,live_peak,amplitude);
+            passes[index] =
+                endpoints > 0 && m.frames > 2 * RATE && rms > 0.0001 && amplitude > 0.0001;
+        }
+        ensure!(
+            passes[0] && passes[1],
+            "generated 440Hz fixture missing in one or both modes: default={}, all={}",
+            passes[0],
+            passes[1]
+        );
+        Ok(())
+    }
+
     #[test]
     #[ignore = "only when an approved 440Hz fixture is playing through the default output"]
     fn wasapi_fixture() -> Result<()> {

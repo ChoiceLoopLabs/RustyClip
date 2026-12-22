@@ -34,6 +34,7 @@ pub struct SettingsView {
     waiting_since: Option<Instant>,
     devices: Vec<String>,
     scan_pending: bool,
+    suggestion_pending: Option<(u64, Instant)>,
     scan_since: Option<Instant>,
     scanned: bool,
     capturing: bool,
@@ -50,6 +51,32 @@ impl SettingsView {
         self.cloud.event(event);
         self.developer_folders.event(event);
         match event {
+            AppEvent::ClipsDirectorySelected(path) => {
+                if !self.waiting {
+                    if let Some(draft) = &mut self.draft {
+                        draft.clips_dir = Some(path.clone());
+                    }
+                }
+            }
+            AppEvent::DetectedWindowSelected { id, selection } => {
+                if self
+                    .suggestion_pending
+                    .is_some_and(|(pending, _)| pending == *id)
+                {
+                    self.suggestion_pending = None;
+                    if !self.waiting {
+                        if let (Some(draft), Some((title, exe))) = (&mut self.draft, selection) {
+                            stage_detected_window(draft, title, exe);
+                            self.notice = Some((
+                                true,
+                                "Game window selected. Save settings to apply.".into(),
+                            ));
+                        } else {
+                            self.notice = Some((false, "The detected game window is gone, hidden or ambiguous. Return to the game and retry.".into()));
+                        }
+                    }
+                }
+            }
             AppEvent::Devices(devices) => {
                 self.devices = devices
                     .iter()
@@ -119,6 +146,13 @@ impl SettingsView {
                 "Audio device scan timed out. Try Refresh again.".into(),
             ));
         }
+        if self
+            .suggestion_pending
+            .is_some_and(|(_, since)| since.elapsed() >= Duration::from_secs(15))
+        {
+            self.suggestion_pending = None;
+            self.notice = Some((false, "Game window selection timed out. Try again.".into()));
+        }
         self.synchronize(&snapshot.settings);
         if self.draft.is_none() {
             return;
@@ -133,14 +167,24 @@ impl SettingsView {
         let validation = self.draft.as_ref().and_then(validate);
         ui.horizontal_wrapped(|ui| {
             let save = egui::Button::new(RichText::new("Save settings").strong().color(
-                if dirty && !self.waiting && !self.external_change && validation.is_none() {
+                if dirty
+                    && !self.waiting
+                    && self.suggestion_pending.is_none()
+                    && !self.external_change
+                    && validation.is_none()
+                {
                     theme::tone(PRIMARY_INK)
                 } else {
                     theme::tone(MUTED)
                 },
             ))
             .fill(
-                if dirty && !self.waiting && !self.external_change && validation.is_none() {
+                if dirty
+                    && !self.waiting
+                    && self.suggestion_pending.is_none()
+                    && !self.external_change
+                    && validation.is_none()
+                {
                     theme::tone(AMBER)
                 } else {
                     theme::surface(theme::CARD)
@@ -149,7 +193,11 @@ impl SettingsView {
             .corner_radius(RADIUS);
             if ui
                 .add_enabled(
-                    dirty && !self.waiting && !self.external_change && validation.is_none(),
+                    dirty
+                        && !self.waiting
+                        && self.suggestion_pending.is_none()
+                        && !self.external_change
+                        && validation.is_none(),
                     save,
                 )
                 .clicked()
@@ -174,6 +222,7 @@ impl SettingsView {
                     )
                     .clicked()
                 {
+                    self.suggestion_pending = None;
                     if self.external_change {
                         self.baseline.clone_from(&self.last_snapshot);
                     }
@@ -359,19 +408,31 @@ impl SettingsView {
                     }
                 });
                 ui.separator();
+                ui.label(RichText::new("Clip destination").strong());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(cfg.clips_dir.as_deref().unwrap_or("Default folder"));
+                    if ui.button("Choose folder").clicked() {
+                        self.send(tx, UiCommand::PickClipsDirectory);
+                    }
+                    if cfg.clips_dir.is_some() && ui.button("Reset to default").clicked() {
+                        cfg.clips_dir = None;
+                    }
+                });
+                ui.label(RichText::new("New clips are saved here after applying settings. Existing recordings are never moved or deleted.").small().color(theme::tone(MUTED)));
+                ui.separator();
                 settings_grid(ui, "recorder_values", |ui| {
                     ui.label("Buffer length");
                     ui.add(
                         egui::DragValue::new(&mut cfg.buffer_seconds)
-                            .range(10..=120)
+                            .range(15..=300)
                             .speed(2.0)
                             .suffix(" seconds"),
                     );
                     ui.end_row();
 
-                    ui.label("Capture area");
+                    ui.label("Output resolution");
                     egui::ComboBox::from_id_salt("settings_resolution")
-                        .selected_text(format_resolution(cfg.width, cfg.height))
+                        .selected_text(format_resolution(cfg.output_width, cfg.output_height))
                         .width(control_width(ui))
                         .show_ui(ui, |ui| {
                             for (width, height) in [
@@ -382,18 +443,19 @@ impl SettingsView {
                                 (Some(2560), Some(1440)),
                                 (Some(3840), Some(2160)),
                             ] {
-                                let selected = cfg.width == width && cfg.height == height;
+                                let selected =
+                                    cfg.output_width == width && cfg.output_height == height;
                                 if ui
                                     .selectable_label(selected, format_resolution(width, height))
                                     .clicked()
                                 {
-                                    cfg.width = width;
-                                    cfg.height = height;
+                                    cfg.output_width = width;
+                                    cfg.output_height = height;
                                 }
                             }
                         });
                     ui.end_row();
-                    if let (Some(w), Some(h)) = (&mut cfg.width, &mut cfg.height) {
+                    if let (Some(w), Some(h)) = (&mut cfg.output_width, &mut cfg.output_height) {
                         ui.label("Width × height");
                         ui.horizontal_wrapped(|ui| {
                             ui.add(egui::DragValue::new(w).range(128..=7680).speed(2.0));
@@ -404,12 +466,116 @@ impl SettingsView {
                     }
 
                     ui.label("Frame rate");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut cfg.fps, 30, "30 FPS");
+                        ui.selectable_value(&mut cfg.fps, 60, "60 FPS");
+                        if !matches!(cfg.fps, 30 | 60) {
+                            ui.label(format!("{} FPS (custom)", cfg.fps));
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Buffer disk cap");
                     ui.add(
-                        egui::DragValue::new(&mut cfg.fps)
-                            .range(15..=120)
-                            .suffix(" FPS"),
+                        egui::DragValue::new(&mut cfg.buffer_disk_cap_mib)
+                            .range(256..=32768)
+                            .speed(256.)
+                            .suffix(" MiB"),
                     );
                     ui.end_row();
+                    ui.label("Detected game");
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(hint) = &snapshot.detected_window {
+                            ui.label(&hint.game_title);
+                            if ui.add_enabled(!self.waiting && !self.external_change && self.suggestion_pending.is_none(),
+                                egui::Button::new("Use detected game window")).clicked() {
+                                if tx.send(UiCommand::UseDetectedGameWindow { id: hint.id }).is_ok() {
+                                    self.suggestion_pending = Some((hint.id, Instant::now()));
+                                } else {
+                                    self.notice = Some((false, "Recorder connection unavailable.".into()));
+                                }
+                            }
+                        } else {
+                            helper(ui, "Open a recognized game, then return here while its window is visible.");
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("");
+                    helper(ui, "Select a detected window, then save settings. This does not automatically switch games; GDI window capture requires the game to stay visible and not minimized.");
+                    ui.end_row();
+                    ui.label("Capture source");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .selectable_label(cfg.capture_window_title.is_none(), "Monitor")
+                            .clicked()
+                        {
+                            self.suggestion_pending = None;
+                            cfg.capture_window_title = None;
+                            cfg.capture_window_exe = None;
+                        }
+                        if ui
+                            .selectable_label(cfg.capture_window_title.is_some(), "Window (manual)")
+                            .clicked()
+                            && cfg.capture_window_title.is_none()
+                        {
+                            self.suggestion_pending = None;
+                            cfg.capture_window_title = Some(String::new());
+                            cfg.capture_window_exe = Some(String::new());
+                            cfg.capture_backend = "gdigrab".into();
+                            cfg.output_index = 0;
+                            cfg.width = None;
+                            cfg.height = None;
+                        }
+                    });
+                    ui.end_row();
+                    if let Some(title) = &mut cfg.capture_window_title {
+                        ui.label("Exact window title");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(title)
+                                    .hint_text("Game window title")
+                                    .char_limit(256),
+                            )
+                            .changed()
+                        {
+                            self.suggestion_pending = None;
+                        }
+                        ui.end_row();
+                        ui.label("Executable name");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(
+                                    cfg.capture_window_exe.get_or_insert_with(String::new),
+                                )
+                                .hint_text("game.exe")
+                                .char_limit(128),
+                            )
+                            .changed()
+                        {
+                            self.suggestion_pending = None;
+                        }
+                        ui.end_row();
+                    } else {
+                        ui.label("Monitor index");
+                        ui.add(egui::DragValue::new(&mut cfg.output_index).range(0..=31));
+                        ui.end_row();
+                        ui.label("Capture backend");
+                        egui::ComboBox::from_id_salt("capture_backend")
+                            .selected_text(&cfg.capture_backend)
+                            .show_ui(ui, |ui| {
+                                for (id, label) in [
+                                    ("auto", "Automatic"),
+                                    ("ddagrab", "DXGI desktop duplication"),
+                                    ("gdigrab", "GDI compatibility"),
+                                ] {
+                                    ui.selectable_value(
+                                        &mut cfg.capture_backend,
+                                        id.to_owned(),
+                                        label,
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                    }
 
                     ui.label("Preferred codec");
                     egui::ComboBox::from_id_salt("settings_codec")
@@ -422,6 +588,8 @@ impl SettingsView {
                                 "hevc_nvenc",
                                 "h264_qsv",
                                 "hevc_qsv",
+                                "h264_amf",
+                                "hevc_amf",
                                 "libx264",
                             ] {
                                 ui.selectable_value(
@@ -441,8 +609,24 @@ impl SettingsView {
                             .suffix(" kbps"),
                     );
                     ui.end_row();
+                    ui.label("Quality presets");
+                    ui.horizontal_wrapped(|ui| {
+                        for (value, label) in [
+                            (8000, "Efficient"),
+                            (14000, "Balanced"),
+                            (25000, "High quality"),
+                        ] {
+                            if ui
+                                .selectable_label(cfg.bitrate_kbps == value, label)
+                                .clicked()
+                            {
+                                cfg.bitrate_kbps = value;
+                            }
+                        }
+                    });
+                    ui.end_row();
                 });
-                helper(ui, "Use an even buffer length from 10–120 seconds. H.264 is easiest to share. Changes may restart the buffer.");
+                helper(ui, "Choose a 15-300 second buffer. H.264 is easiest to share. Changes may restart the buffer. If recording repeatedly stalls, try 720p / 30 FPS.");
             },
         );
     }
@@ -941,7 +1125,7 @@ fn helper(ui: &mut egui::Ui, text: &str) {
 fn format_resolution(width: Option<u32>, height: Option<u32>) -> String {
     match (width, height) {
         (Some(w), Some(h)) => format!("{w} × {h}"),
-        _ => "Display resolution".into(),
+        _ => "Native source resolution".into(),
     }
 }
 
@@ -949,6 +1133,8 @@ fn encoder_label(encoder: &str) -> &str {
     match encoder {
         "auto" => "Auto (recommended)",
         "h264_qsv" => "H.264 (Intel Quick Sync)",
+        "h264_amf" => "H.264 (AMD AMF)",
+        "hevc_amf" => "HEVC / H.265 (AMD AMF)",
         "hevc_qsv" => "HEVC / H.265 (Intel Quick Sync)",
         "libx264" => "H.264 (software)",
         "hevc_nvenc" => "HEVC / H.265 (NVENC)",
@@ -972,6 +1158,16 @@ fn captured_hotkey(key: egui::Key, modifiers: egui::Modifiers) -> String {
     parts.join("+")
 }
 
+// Stage only source fields, preserving every unrelated pending UI edit.
+fn stage_detected_window(draft: &mut SettingsData, title: &str, exe: &str) {
+    draft.capture_window_title = Some(title.into());
+    draft.capture_window_exe = Some(exe.into());
+    draft.capture_backend = "gdigrab".into();
+    draft.output_index = 0;
+    draft.width = None;
+    draft.height = None;
+}
+
 fn validate(settings: &SettingsData) -> Option<&'static str> {
     if !settings.system_audio_volume.is_finite()
         || !(0.0..=2.0).contains(&settings.system_audio_volume)
@@ -992,8 +1188,47 @@ fn validate(settings: &SettingsData) -> Option<&'static str> {
     if !(45..=90).contains(&settings.glass_tint) {
         return Some("Dark tint must be between 45 and 90 percent.");
     }
-    if !(10..=120).contains(&settings.buffer_seconds) || settings.buffer_seconds % 2 != 0 {
-        return Some("Buffer length must be an even number from 10 to 120 seconds.");
+    if !(15..=300).contains(&settings.buffer_seconds) {
+        return Some("Buffer length must be between 15 and 300 seconds.");
+    }
+    if !(256..=32768).contains(&settings.buffer_disk_cap_mib) {
+        return Some("Buffer disk cap must be between 256 and 32768 MiB.");
+    }
+    if settings.output_index > 31 {
+        return Some("Monitor index must be between 0 and 31.");
+    }
+    match (&settings.capture_window_title, &settings.capture_window_exe) {
+        (None, None) => {
+            if settings.capture_backend == "gdigrab" && settings.output_index != 0 {
+                return Some("GDI monitor capture only supports the primary monitor.");
+            }
+        }
+        (Some(title), Some(exe)) => {
+            if title.trim().is_empty()
+                || title.encode_utf16().count() > 256
+                || title.chars().any(|c| c.is_control())
+            {
+                return Some("Enter the exact visible game window title.");
+            }
+            if exe.len() > 128
+                || !exe.to_ascii_lowercase().ends_with(".exe")
+                || exe.len() <= 4
+                || exe.contains(['/', '\\', ':'])
+                || exe.chars().any(|c| c.is_control())
+            {
+                return Some("Enter the executable basename (such as game.exe), not a path.");
+            }
+        }
+        _ => return Some("Window capture needs both the exact title and executable name."),
+    }
+    match (settings.output_width, settings.output_height) {
+        (None, None) => {}
+        (Some(w), Some(h))
+            if (128..=7680).contains(&w)
+                && (128..=4320).contains(&h)
+                && w % 2 == 0
+                && h % 2 == 0 => {}
+        _ => return Some("Output width and height must be even, within 128 x 128 to 7680 x 4320."),
     }
     if let (Some(w), Some(h)) = (settings.width, settings.height) {
         if !(128..=7680).contains(&w) || !(128..=4320).contains(&h) || w % 2 != 0 || h % 2 != 0 {
@@ -1006,6 +1241,34 @@ fn validate(settings: &SettingsData) -> Option<&'static str> {
         return Some("Use a supported shortcut such as Alt+F10, F8, or Ctrl+Shift+F9.");
     }
     None
+}
+
+#[cfg(test)]
+mod detected_window_tests {
+    use super::*;
+    #[test]
+    fn detected_window_stages_only_capture_source_fields() {
+        let mut settings = SettingsData {
+            fps: 30,
+            output_index: 2,
+            width: Some(1280),
+            height: Some(720),
+            output_width: Some(1920),
+            output_height: Some(1080),
+            hotkey: "Ctrl+F10".into(),
+            mic_volume: 0.7,
+            ..SettingsData::default()
+        };
+        let mut expected = settings.clone();
+        expected.capture_window_title = Some("Synthetic game".into());
+        expected.capture_window_exe = Some("game.exe".into());
+        expected.capture_backend = "gdigrab".into();
+        expected.output_index = 0;
+        expected.width = None;
+        expected.height = None;
+        stage_detected_window(&mut settings, "Synthetic game", "game.exe");
+        assert_eq!(settings, expected);
+    }
 }
 
 #[cfg(test)]
@@ -1054,13 +1317,13 @@ mod tests {
     fn invalid_buffer_and_resolution_rejected_before_save() {
         assert!(validate(&SettingsData::default()).is_none());
         let bad_buffer = SettingsData {
-            buffer_seconds: 31,
+            buffer_seconds: 301,
             ..Default::default()
         };
         assert!(validate(&bad_buffer).is_some());
         let bad_resolution = SettingsData {
-            width: Some(1281),
-            height: Some(720),
+            output_width: Some(1281),
+            output_height: Some(720),
             ..Default::default()
         };
         assert!(validate(&bad_resolution).is_some());

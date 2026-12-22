@@ -25,6 +25,8 @@ pub struct ClipViewer {
 enum Dialog {
     Rename(String),
     Delete,
+    Trim { start_ms: u64, end_ms: u64 },
+    Export,
 }
 
 impl ClipViewer {
@@ -218,7 +220,7 @@ impl ClipViewer {
                     egui::WidgetType::Button,
                     true,
                     if clip.local {
-                        "Play clip in the Windows player"
+                        "Open RustyClip native player"
                     } else {
                         "Open clip in Google Drive"
                     },
@@ -226,14 +228,14 @@ impl ClipViewer {
             });
             if response.clicked() {
                 let action = if clip.local {
-                    UiCommand::PlayClip(clip.id.clone())
+                    UiCommand::PlayInApp(clip.id.clone())
                 } else {
                     UiCommand::OpenClipDrive(clip.id.clone())
                 };
                 send(tx, action);
             }
             response.on_hover_text(if clip.local {
-                "Play in the Windows media player"
+                "Open RustyClip player"
             } else {
                 "Watch in Google Drive"
             });
@@ -339,7 +341,28 @@ impl ClipViewer {
                     )
                     .clicked()
             {
-                send(tx, UiCommand::PlayClip(clip.id.clone()));
+                send(tx, UiCommand::PlayInApp(clip.id.clone()));
+            }
+            if clip.local {
+                if ui.button("Play in Windows").clicked() {
+                    send(tx, UiCommand::PlayClip(clip.id.clone()));
+                }
+                if ui.button("Open file location").clicked() {
+                    send(tx, UiCommand::OpenClipLocation(clip.id.clone()));
+                }
+                if ui.button("Export MP4").clicked() {
+                    self.dialog = Some(Dialog::Export);
+                }
+                if ui
+                    .add_enabled(clip.duration_ms >= 500, egui::Button::new("Trim"))
+                    .on_disabled_hover_text("Wait until video duration is available")
+                    .clicked()
+                {
+                    self.dialog = Some(Dialog::Trim {
+                        start_ms: 0,
+                        end_ms: clip.duration_ms.min(300_000),
+                    });
+                }
             }
             if clip.drive_link.is_some() {
                 if ui.button("Open in Drive").clicked() {
@@ -543,6 +566,37 @@ fn draw_dialog(
                     );
                     if action.clicked() || (valid && edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                         send(tx, UiCommand::RenameClip { id: clip.id.clone(), title: new_title.into() });
+                        done = true;
+                    }
+                });
+            }
+            Dialog::Export => {
+                ui.label(RichText::new("Export MP4").strong().size(19.0));
+                ui.label("Save a standalone copy to the Exports subfolder inside your clips directory. The original will stay in your library.");
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() { done = true; }
+                    if ui.button("Export copy").clicked() {
+                        send(tx, UiCommand::ExportClip(clip.id.clone()));
+                        done = true;
+                    }
+                });
+            }
+            Dialog::Trim { start_ms, end_ms } => {
+                ui.label(RichText::new("Trim clip").strong().size(19.0));
+                ui.label("Choose a start and end time. The trimmed video will be a new local library clip; the original stays unchanged.");
+                let mut start = *start_ms as f64 / 1000.;
+                let mut end = *end_ms as f64 / 1000.;
+                let total = clip.duration_ms as f64 / 1000.;
+                ui.add(egui::Slider::new(&mut start, 0.0..=total).text("Start (s)").fixed_decimals(2));
+                ui.add(egui::Slider::new(&mut end, 0.0..=total).text("End (s)").fixed_decimals(2));
+                *start_ms = (start * 1000.).round() as u64;
+                *end_ms = ((end * 1000.).round() as u64).min(clip.duration_ms);
+                let length = end_ms.saturating_sub(*start_ms);
+                ui.label(format!("New clip: {:.2} seconds", length as f64 / 1000.));
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() { done = true; }
+                    if ui.add_enabled((500..=300_000).contains(&length), egui::Button::new("Save trimmed copy")).clicked() {
+                        send(tx, UiCommand::TrimClip { id: clip.id.clone(), start_ms: *start_ms, end_ms: *end_ms });
                         done = true;
                     }
                 });

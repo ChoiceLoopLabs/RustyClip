@@ -255,6 +255,7 @@ pub fn section_title(ui: &mut egui::Ui, name: &str, description: &str) {
 #[derive(Clone, Copy)]
 pub enum Icon {
     Mark,
+    Home,
     Library,
     Gamepad,
     Audio,
@@ -297,6 +298,19 @@ pub fn icon(p: &egui::Painter, icon: Icon, rect: egui::Rect, color: C) {
             ]);
             line(&[(12.5, 14.), (19.5, 20.)]);
             line(&[(8.6, 8.), (12.7, 8.), (14., 9.), (12.7, 10.), (8.6, 10.)]);
+        }
+        Icon::Home => {
+            line(&[(3., 11.), (12., 3.5), (21., 11.)]);
+            line(&[
+                (5.5, 10.),
+                (5.5, 20.),
+                (10., 20.),
+                (10., 14.),
+                (14., 14.),
+                (14., 20.),
+                (18.5, 20.),
+                (18.5, 10.),
+            ]);
         }
         Icon::Library => {
             p.rect_stroke(

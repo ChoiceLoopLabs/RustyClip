@@ -3,7 +3,7 @@ use crate::{
     config::{atomic_write, Config, Credentials, Paths},
     drive_folders::resolve_subfolder,
     tray_hotkey::Update,
-    uploader::{DriveClient, UploadState},
+    uploader::{DriveClient, UploadIssue, UploadState},
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::{Local, Utc};
@@ -33,6 +33,10 @@ struct Job {
     #[serde(default)]
     privacy_blocked: bool,
     #[serde(default)]
+    issue: Option<UploadIssue>,
+    #[serde(default)]
+    original_stamp: Option<ClipStamp>,
+    #[serde(default)]
     manual: bool,
     #[serde(default)]
     folder_name: String,
@@ -44,6 +48,28 @@ struct Job {
     next_attempt: i64,
     #[serde(default)]
     complete: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ClipStamp {
+    bytes: u64,
+    modified_ns: u128,
+}
+fn clip_stamp(path: &Path) -> Result<ClipStamp> {
+    let meta = path.metadata()?;
+    Ok(ClipStamp {
+        bytes: meta.len(),
+        modified_ns: meta
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos(),
+    })
+}
+fn verify_clip_stamp(path: &Path, stamp: &ClipStamp) -> Result<()> {
+    if clip_stamp(path)? != *stamp {
+        return Err(UploadIssue::LocalChanged.into());
+    }
+    Ok(())
 }
 
 const MAX_SEALED_JOB: u64 = 512 * 1024;
@@ -228,6 +254,7 @@ fn enqueue_inner(paths: &Paths, cfg: &Config, path: PathBuf, manual: bool) -> Re
             .unwrap_or_default();
         stored_game_folder(&meta)
     });
+    let original_stamp = Some(clip_stamp(&path)?);
     let job = Job {
         id: Uuid::new_v4(),
         path,
@@ -238,6 +265,8 @@ fn enqueue_inner(paths: &Paths, cfg: &Config, path: PathBuf, manual: bool) -> Re
         target: None,
         game_folder,
         privacy_blocked: false,
+        issue: None,
+        original_stamp,
         manual,
         folder_name: cfg.drive.label(),
         state: UploadState::default(),
@@ -279,6 +308,10 @@ fn due_jobs(paths: &Paths, profile: &str, session: Uuid, auto: bool) -> Vec<Job>
         j.owner_profile == profile
             && j.owner_session == Some(session)
             && !j.complete
+            && !matches!(
+                j.issue,
+                Some(UploadIssue::StorageQuota | UploadIssue::LocalChanged)
+            )
             && (auto || j.manual)
             && j.next_attempt <= now
     });
@@ -336,6 +369,7 @@ pub fn rows(paths: &Paths) -> Vec<(String, crate::ui_model::UploadRow)> {
             ClipStatus::Failed if wrong_grant => {
                 "Previous Google authorization; clip kept local".into()
             }
+            ClipStatus::Failed if j.issue.is_some() => j.issue.unwrap().to_string(),
             ClipStatus::Failed if j.privacy_blocked => {
                 "Destination sharing is public or could not be verified; clip kept local".into()
             }
@@ -383,6 +417,10 @@ pub fn retry(paths: &Paths, id: &str) -> Result<()> {
             && j.owner_profile == creds.profile,
         "Upload belongs to a different or legacy Google sign-in; clip remains local."
     );
+    if let Some(stamp) = &j.original_stamp {
+        verify_clip_stamp(&j.path, stamp)?;
+    }
+    j.issue = None;
     j.next_attempt = 0;
     j.manual = true;
     save(paths, &j)
@@ -488,6 +526,13 @@ async fn process(
     up: &Sender<Update>,
 ) -> Result<()> {
     validate_local_clip(paths, &cfg.borrow().clone(), &job.path)?;
+    if let Some(stamp) = &job.original_stamp {
+        verify_clip_stamp(&job.path, stamp)?;
+    } else {
+        job.original_stamp = Some(clip_stamp(&job.path)?);
+        save(paths, job)?;
+    }
+    job.issue = None;
     // Even manual/retried uploads must not send clips into a publicly shared
     // or unverifiable folder. Check before creating any nested folders, then
     // recheck each actual destination because permissions can be changed in Drive.
@@ -522,7 +567,13 @@ async fn process(
     let file_id = drive
         .upload(&job.path, &folder, &mut state, |fresh| {
             snapshot.state = fresh.clone();
-            save(paths, &snapshot)
+            // Persist the provider's acknowledged checkpoint even if the source changed; the
+            // next attempt is blocked instead of resetting a resumable upload silently.
+            save(paths, &snapshot)?;
+            if let Some(stamp) = &snapshot.original_stamp {
+                verify_clip_stamp(&snapshot.path, stamp)?;
+            }
+            Ok(())
         })
         .await;
     job.state = state;
@@ -578,6 +629,29 @@ async fn process(
     Ok(())
 }
 
+async fn wait_for_upload_stop(
+    mut cfg: watch::Receiver<Config>,
+    mut stop: watch::Receiver<bool>,
+    manual: bool,
+    profile: String,
+) {
+    loop {
+        let allowed = {
+            let live = cfg.borrow();
+            (manual || live.drive.auto_upload)
+                && live
+                    .drive
+                    .credentials()
+                    .ok()
+                    .is_some_and(|creds| creds.profile == profile)
+        };
+        if !allowed || *stop.borrow() {
+            return;
+        }
+        tokio::select! { result = cfg.changed() => { if result.is_err() { return; } }, result = stop.changed() => { if result.is_err() { return; } } }
+    }
+}
+
 pub async fn work(
     paths: Paths,
     mut cfg: watch::Receiver<Config>,
@@ -617,18 +691,38 @@ pub async fn work(
                         if let Ok(mut a) = ACTIVE.lock() {
                             *a = Some((job.id, std::time::Instant::now(), job.state.bytes_done));
                         }
-                        let result = process(&paths, &mut job, &drive, &cfg, &up).await;
+                        let manual = job.manual;
+                        let profile = job.owner_profile.clone();
+                        let result = tokio::select! {
+                            biased;
+                            _ = wait_for_upload_stop(cfg.clone(), stop.clone(), manual, profile) => None,
+                            result = process(&paths, &mut job, &drive, &cfg, &up) => Some(result),
+                        };
                         if let Ok(mut a) = ACTIVE.lock() {
                             *a = None;
                         }
-                        if result.is_err() {
+                        let Some(result) = result else {
+                            // The process may have written a newer durable checkpoint. Do not
+                            // overwrite it with the older in-memory job after cancelling a future.
+                            say(&up, "Upload paused. The local clip and last acknowledged checkpoint were kept.");
+                            break;
+                        };
+                        if let Err(error) = result {
+                            job.issue = error.downcast_ref::<UploadIssue>().copied();
                             // Do not leak OAuth, resumable-session URLs or local filenames to logs.
                             job.failures = job.failures.saturating_add(1);
-                            job.next_attempt = Utc::now().timestamp() + retry_seconds(job.failures);
+                            let delay = if job.issue == Some(UploadIssue::RateLimited) {
+                                retry_seconds(job.failures).max(60)
+                            } else {
+                                retry_seconds(job.failures)
+                            };
+                            job.next_attempt = Utc::now().timestamp() + delay;
                             if save(&paths, &job).is_err() {
                                 tracing::warn!("couldn't checkpoint a queue entry");
                             }
-                            if job.privacy_blocked {
+                            if let Some(issue) = job.issue {
+                                say(&up, &issue.to_string());
+                            } else if job.privacy_blocked {
                                 say(&up, "Drive destination sharing could not be verified as non-public. The MP4 is still local.");
                             } else {
                                 say(&up, "Drive upload pending. The MP4 is still local.");
@@ -659,6 +753,8 @@ mod tests {
             target: None,
             game_folder: None,
             privacy_blocked: false,
+            issue: None,
+            original_stamp: None,
             manual: true,
             folder_name: "fixture".into(),
             state: UploadState {
@@ -797,5 +893,39 @@ mod tests {
         assert!(!enqueue(&p, &Config::default(), p.local.join("clip.mp4"))
             .expect("no upload requested"));
         assert!(!p.local.join("queue").exists());
+    }
+}
+
+#[cfg(test)]
+mod mvp_cloud_tests {
+    use super::*;
+    #[test]
+    fn changed_clip_is_rejected_without_resetting_resume() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("fixture.mp4");
+        fs::write(&file, b"original")?;
+        let stamp = clip_stamp(&file)?;
+        assert!(verify_clip_stamp(&file, &stamp).is_ok());
+        fs::write(&file, b"changed length fixture")?;
+        assert_eq!(
+            verify_clip_stamp(&file, &stamp)
+                .unwrap_err()
+                .downcast_ref::<UploadIssue>(),
+            Some(&UploadIssue::LocalChanged)
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn revoked_automatic_upload_opt_in_stops_waiter() {
+        let mut config = Config::default();
+        config.drive.auto_upload = false;
+        let (_tx, rx) = watch::channel(config);
+        let (_stop_tx, stop) = watch::channel(false);
+        assert!(tokio::time::timeout(
+            Duration::from_millis(100),
+            wait_for_upload_stop(rx, stop, false, "fixture".into())
+        )
+        .await
+        .is_ok());
     }
 }

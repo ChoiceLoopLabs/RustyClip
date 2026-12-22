@@ -152,7 +152,7 @@ pub fn index(paths: &Paths, cfg: &Config) -> Vec<ClipRow> {
                     chrono::DateTime::from_timestamp(time, 0)
                         .map(|t| {
                             t.with_timezone(&chrono::Local)
-                                .format("Replay Â· %b %-d, %H:%M")
+                                .format("Replay · %b %-d, %H:%M")
                                 .to_string()
                         })
                         .unwrap_or_else(|| id.clone())

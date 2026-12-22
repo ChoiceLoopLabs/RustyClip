@@ -479,7 +479,9 @@ pub struct LiveStatus {
     pub game_history: std::collections::VecDeque<(Instant, crate::game_detection::GameInfo)>,
     pub game_artwork: Option<PathBuf>,
     pub game_icon: Option<PathBuf>,
+    pub(crate) detected_window: Option<crate::game_detection::DetectedWindow>,
     pub system_audio_level: Option<f32>,
+    pub loopback_status: Option<(u32, bool)>,
     pub mic_audio_level: Option<f32>,
     pub audio_outputs: Vec<(String, String)>,
 }
@@ -493,8 +495,8 @@ impl LiveStatus {
         while self
             .game_history
             .front()
-            .is_some_and(|(t, _)| now.saturating_duration_since(*t) > Duration::from_secs(125))
-            || self.game_history.len() > 130
+            .is_some_and(|(t, _)| now.saturating_duration_since(*t) > Duration::from_secs(305))
+            || self.game_history.len() > 310
         {
             self.game_history.pop_front();
         }
@@ -512,6 +514,7 @@ impl LiveStatus {
                 let item = counts.entry(&game.id).or_insert((0, index, game));
                 item.0 += 1;
                 item.1 = index;
+                item.2 = game;
             }
         }
         counts

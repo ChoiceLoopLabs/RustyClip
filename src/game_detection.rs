@@ -6,29 +6,35 @@ use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
     fs,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::MetadataExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Component, Path, PathBuf, Prefix},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE},
+    Foundation::{HANDLE, HWND, RECT, STILL_ACTIVE, WAIT_TIMEOUT},
     Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject,
         BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
     },
     Storage::{FileSystem::GetDriveTypeW, Packaging::Appx::GetPackageFamilyName},
     System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     },
     UI::{
         Shell::ExtractIconExW,
         WindowsAndMessaging::{
-            DestroyIcon, DrawIconEx, GetForegroundWindow, GetWindowThreadProcessId, DI_NORMAL,
-            HICON,
+            DestroyIcon, DrawIconEx, GetClientRect, GetForegroundWindow, GetWindowTextW,
+            GetWindowThreadProcessId, IsIconic, IsWindowVisible, DI_NORMAL, HICON,
         },
     },
 };
@@ -57,6 +63,8 @@ impl GameInfo {
 }
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const WINDOW_HINT_TTL: Duration = Duration::from_secs(90);
+static WINDOW_HINT_ID: AtomicU64 = AtomicU64::new(1);
 const DESKTOP_GRACE: Duration = Duration::from_secs(8);
 const MANIFEST_LIMIT: u64 = 128 * 1024;
 const CACHE_TTL: Duration = Duration::from_secs(60);
@@ -83,6 +91,9 @@ pub struct Detector {
     gdk_cache: HashMap<PathBuf, (Instant, Option<GameInfo>)>,
     custom: CustomCache,
     icon_source: Option<PathBuf>,
+    foreground: Option<Arc<ForegroundProcess>>,
+    confirmed_process: Option<Arc<ForegroundProcess>>,
+    suggested_window: Option<DetectedWindow>,
     icons: HashMap<String, (Instant, Option<PathBuf>)>,
 }
 impl Default for Detector {
@@ -97,6 +108,9 @@ impl Default for Detector {
             gdk_cache: HashMap::new(),
             custom: CustomCache::default(),
             icon_source: None,
+            foreground: None,
+            confirmed_process: None,
+            suggested_window: None,
             icons: HashMap::new(),
         }
     }
@@ -111,21 +125,84 @@ impl Detector {
             return self.current.clone();
         }
         self.last_poll = Some(now);
-        let identified = foreground_process().and_then(|foreground| {
+        // At most two process handles: the current foreground and the last
+        // confirmed game. The latter enables immediate exit detection while
+        // Alt+Tabbed, without scanning running processes or retaining PIDs alone.
+        if self.confirmed_process.as_ref().is_some_and(|p| !p.alive()) {
+            self.clear_game();
+        }
+        let identity = foreground_window();
+        let foreground = identity.and_then(|(_, pid)| {
+            self.foreground
+                .iter()
+                .chain(self.confirmed_process.iter())
+                .find(|process| process.pid == pid && process.alive())
+                .cloned()
+                .or_else(|| ForegroundProcess::open(pid).map(Arc::new))
+        });
+        self.foreground = foreground.clone();
+        let identified = foreground.and_then(|foreground| {
             self.classify(&foreground.image, foreground.family.as_deref(), now)
-                .map(|game| (game, foreground.image))
+                .map(|game| (game, foreground))
         });
         self.observe(identified.as_ref().map(|(game, _)| game.clone()), now);
+        if self
+            .suggested_window
+            .as_ref()
+            .is_some_and(|window| !window.available())
+        {
+            self.suggested_window = None;
+        }
+        // A non-game Alt+Tab does not invalidate a still-visible recognized target.
+        // Another recognized foreground game, however, must reconfirm before offering
+        // a different window. No capture is started or reloaded by this observation.
+        if let Some((game, process)) = identified.as_ref() {
+            if game == &self.current {
+                if let Some((hwnd, pid)) = identity.filter(|(hwnd, pid)| {
+                    *pid == process.pid
+                        && unsafe { GetForegroundWindow() } as usize == *hwnd
+                        && visible_window(*hwnd, *pid)
+                }) {
+                    if let Some(window) = self
+                        .suggested_window
+                        .as_mut()
+                        .filter(|w| w.hwnd == hwnd && w.process.pid == pid && w.game == *game)
+                    {
+                        window.last_foreground = now;
+                    } else {
+                        self.suggested_window = Some(DetectedWindow {
+                            id: WINDOW_HINT_ID.fetch_add(1, Ordering::Relaxed),
+                            game: game.clone(),
+                            process: process.clone(),
+                            hwnd,
+                            last_foreground: now,
+                        });
+                    }
+                }
+            } else {
+                self.suggested_window = None;
+            }
+        }
         if self.current.id == "desktop" {
             self.icon_source = None;
-        } else if let Some((game, image)) = identified {
+            self.confirmed_process = None;
+        } else if let Some((game, process)) = identified {
             if game == self.current {
                 // Only retain the confirmed game's image; unrelated foreground
                 // apps and tentative games must not overwrite this icon source.
-                self.icon_source = Some(image);
+                self.icon_source = Some(process.image.clone());
+                self.confirmed_process = Some(process);
             }
         }
         self.current.clone()
+    }
+
+    /// A recognized, still-visible window suggestion only; never a capture command.
+    pub(crate) fn suggested_window(&self) -> Option<DetectedWindow> {
+        self.suggested_window
+            .as_ref()
+            .filter(|w| w.available())
+            .cloned()
     }
 
     /// Best-effort native executable icon for the confirmed game. Call from the
@@ -145,6 +222,14 @@ impl Detector {
         }
         self.icons.insert(key, (Instant::now(), path.clone()));
         path
+    }
+
+    fn clear_game(&mut self) {
+        self.current = GameInfo::default();
+        self.pending = None;
+        self.last_game = None;
+        self.icon_source = None;
+        self.confirmed_process = None;
     }
 
     fn observe(&mut self, candidate: Option<GameInfo>, now: Instant) {
@@ -246,8 +331,61 @@ impl Detector {
 }
 
 struct ForegroundProcess {
+    pid: u32,
+    handle: OwnedHandle,
+    can_wait: bool,
     image: PathBuf,
     family: Option<String>,
+}
+
+impl ForegroundProcess {
+    fn alive(&self) -> bool {
+        let handle = self.handle.as_raw_handle();
+        if self.can_wait {
+            // A signaled process is terminated even when it exited with code 259.
+            return unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT;
+        }
+        let mut exit_code = 0;
+        // Fallback when synchronization access was denied by the OS.
+        (unsafe { GetExitCodeProcess(handle, &mut exit_code) != 0 })
+            && exit_code == STILL_ACTIVE as u32
+    }
+
+    fn open(pid: u32) -> Option<Self> {
+        // Synchronization is read-only. Retain the old limited-query fallback,
+        // never request VM read, terminate, inject or elevated permissions.
+        let mut process = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        let can_wait = !process.is_null();
+        if !can_wait {
+            process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        }
+        if process.is_null() {
+            return None;
+        }
+        // OpenProcess returns an owned kernel handle; OwnedHandle closes it on
+        // every early-return and is safe to move between blocking worker threads.
+        let handle = unsafe { OwnedHandle::from_raw_handle(process) };
+        let mut image = vec![0u16; 32768];
+        let mut size = image.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(process, 0, image.as_mut_ptr(), &mut size) };
+        if ok == 0 || size == 0 || size as usize > image.len() {
+            return None;
+        }
+        let result = Self {
+            pid,
+            handle,
+            can_wait,
+            image: PathBuf::from(OsString::from_wide(&image[..size as usize])),
+            family: foreground_package_family(process),
+        };
+        result.alive().then_some(result)
+    }
 }
 
 /// Query only the foreground process. Package identity is version-independent;
@@ -264,7 +402,7 @@ fn foreground_package_family(process: HANDLE) -> Option<String> {
     package_family_key(&family)
 }
 
-fn foreground_process() -> Option<ForegroundProcess> {
+fn foreground_window() -> Option<(usize, u32)> {
     // All HWND/PID operations are read-only; no process injection or elevation.
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.is_null() {
@@ -277,28 +415,86 @@ fn foreground_process() -> Option<ForegroundProcess> {
     {
         return None;
     }
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if process.is_null() {
-        return None;
+    Some((hwnd as usize, pid))
+}
+
+/// This target is retained only in the tray process's memory, with an owned
+/// process identity to avoid PID reuse. Never derive Serialize or Debug: raw
+/// HWNDs, process paths and titles must not enter snapshots or diagnostics.
+#[derive(Clone)]
+pub(crate) struct DetectedWindow {
+    id: u64,
+    game: GameInfo,
+    process: Arc<ForegroundProcess>,
+    hwnd: usize,
+    last_foreground: Instant,
+}
+impl DetectedWindow {
+    pub(crate) fn hint(&self) -> crate::ui_model::DetectedWindowHint {
+        crate::ui_model::DetectedWindowHint {
+            id: self.id,
+            game_title: self.game.title.clone(),
+        }
     }
-    // QueryFullProcessImageNameW accepts a caller-owned UTF-16 output buffer.
-    // 32K characters covers the Windows extended-length path limit.
-    let mut image = vec![0u16; 32768];
-    let mut size = image.len() as u32;
-    let ok = unsafe { QueryFullProcessImageNameW(process, 0, image.as_mut_ptr(), &mut size) };
-    let family = (ok != 0)
-        .then(|| foreground_package_family(process))
-        .flatten();
+
+    pub(crate) fn available(&self) -> bool {
+        self.last_foreground.elapsed() < WINDOW_HINT_TTL
+            && self.process.alive()
+            && visible_window(self.hwnd, self.process.pid)
+    }
+
+    /// Read the exact native title only after the user explicitly selects the
+    /// suggestion. The regular recorder resolver must find exactly this HWND/PID,
+    /// without ambiguity, before it can populate the draft.
+    pub(crate) fn select(&self, id: u64) -> Option<(String, String)> {
+        if id != self.id || !self.available() {
+            return None;
+        }
+        let mut title = [0u16; 258];
+        let n =
+            unsafe { GetWindowTextW(self.hwnd as HWND, title.as_mut_ptr(), title.len() as i32) };
+        if n <= 0 || n as usize > 256 {
+            return None;
+        }
+        let title = String::from_utf16(&title[..n as usize]).ok()?;
+        let exe = self.process.image.file_name()?.to_str()?.to_owned();
+        if title.trim().is_empty()
+            || title.chars().any(char::is_control)
+            || exe.is_empty()
+            || exe.encode_utf16().count() > 128
+        {
+            return None;
+        }
+        if !crate::buffer::verify_detected_window(&title, &exe, self.hwnd, self.process.pid)
+            || !self.available()
+        {
+            return None;
+        }
+        Some((title, exe))
+    }
+}
+
+fn visible_window(hwnd: usize, pid: u32) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let hwnd = hwnd as HWND;
+    let mut current_pid = 0;
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
     unsafe {
-        CloseHandle(process);
+        GetWindowThreadProcessId(hwnd, &mut current_pid) != 0
+            && current_pid == pid
+            && IsWindowVisible(hwnd) != 0
+            && IsIconic(hwnd) == 0
+            && GetClientRect(hwnd, &mut rect) != 0
+            && rect.right > rect.left
+            && rect.bottom > rect.top
     }
-    if ok == 0 || size == 0 || size as usize > image.len() {
-        return None;
-    }
-    Some(ForegroundProcess {
-        image: PathBuf::from(OsString::from_wide(&image[..size as usize])),
-        family,
-    })
 }
 
 fn excluded_executable(exe: &str) -> bool {
@@ -1161,6 +1357,7 @@ fn read_local_metadata(path: &Path) -> Option<Vec<u8>> {
 #[derive(Default)]
 struct CustomCache {
     checked: Option<Instant>,
+    revision: u64,
     entries: CustomEntries,
 }
 #[derive(Default)]
@@ -1168,12 +1365,12 @@ struct CustomEntries {
     paths: HashMap<String, Option<GameInfo>>,
     packages: HashMap<String, Option<GameInfo>>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Default)]
 #[serde(deny_unknown_fields)]
 struct CustomFile {
     games: Vec<CustomEntry>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct CustomEntry {
     path: Option<String>,
@@ -1181,6 +1378,195 @@ struct CustomEntry {
     id: String,
     title: String,
 }
+const MANUAL_MAPPING_FILE: &str = "game-mappings.json";
+static MANUAL_MAPPING_REVISION: AtomicU64 = AtomicU64::new(0);
+static MANUAL_MAPPING_WRITE: Mutex<()> = Mutex::new(());
+
+fn valid_custom_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
+}
+
+fn manual_executable_key(path: &Path) -> Option<String> {
+    path.extension()?
+        .to_str()?
+        .eq_ignore_ascii_case("exe")
+        .then_some(())?;
+    local_icon_drive(path)?;
+    epic_absolute_key(path)
+}
+
+/// Verify a local PE executable header, without launching or loading the file.
+/// Read at most the DOS header, PE/COFF header and optional-header magic.
+fn valid_manual_executable(path: &Path) -> Option<()> {
+    manual_executable_key(path)?;
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    if excluded_executable(&name) {
+        return None;
+    }
+    ordinary_local_directory(path.parent()?)?;
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let mut dos = [0u8; 64];
+    file.read_exact(&mut dos).ok()?;
+    if &dos[..2] != b"MZ" {
+        return None;
+    }
+    let pe_offset = u32::from_le_bytes(dos[60..64].try_into().ok()?) as u64;
+    if !(64..=1024 * 1024).contains(&pe_offset) || pe_offset + 26 > meta.len() {
+        return None;
+    }
+    file.seek(SeekFrom::Start(pe_offset)).ok()?;
+    let mut pe = [0u8; 26];
+    file.read_exact(&mut pe).ok()?;
+    if &pe[..4] != b"PE\0\0" {
+        return None;
+    }
+    let machine = u16::from_le_bytes(pe[4..6].try_into().ok()?);
+    let sections = u16::from_le_bytes(pe[6..8].try_into().ok()?);
+    let optional_size = u16::from_le_bytes(pe[20..22].try_into().ok()?);
+    let characteristics = u16::from_le_bytes(pe[22..24].try_into().ok()?);
+    let magic = u16::from_le_bytes(pe[24..26].try_into().ok()?);
+    (machine != 0
+        && (1..=96).contains(&sections)
+        && optional_size >= (if magic == 0x20b { 112 } else { 96 })
+        && pe_offset + 24 + optional_size as u64 + 40 * sections as u64 <= meta.len()
+        && characteristics & 0x0002 != 0
+        && characteristics & 0x2000 == 0
+        && matches!(magic, 0x10b | 0x20b))
+    .then_some(())
+}
+
+fn mapping_matches(entry: &CustomEntry, key: &str) -> bool {
+    entry.package_family.is_none()
+        && entry
+            .path
+            .as_deref()
+            .and_then(|path| epic_absolute_key(Path::new(path)))
+            .is_some_and(|path| path == key)
+}
+
+fn load_manual_file(cache_root: &Path) -> anyhow::Result<(PathBuf, CustomFile)> {
+    anyhow::ensure!(
+        ordinary_local_directory(cache_root).is_some(),
+        "The local game mapping folder is unavailable or unsafe."
+    );
+    let path = cache_root.join(MANUAL_MAPPING_FILE);
+    let file = match path.symlink_metadata() {
+        Ok(_) => {
+            let bytes = read_local_metadata(&path).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Existing game mappings are unavailable or invalid; nothing changed."
+                )
+            })?;
+            let parsed: CustomFile =
+                serde_json::from_slice(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes))
+                    .map_err(|_| {
+                    anyhow::anyhow!("Existing game mappings are malformed; nothing changed.")
+                })?;
+            anyhow::ensure!(
+                parsed.games.len() <= LOCAL_MAPPING_LIMIT,
+                "Existing game mappings exceed their limit; nothing changed."
+            );
+            parsed
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => CustomFile::default(),
+        Err(_) => anyhow::bail!("Existing game mappings are unavailable; nothing changed."),
+    };
+    Ok((path, file))
+}
+
+fn save_manual_file(path: &Path, file: &CustomFile) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        file.games.len() <= LOCAL_MAPPING_LIMIT,
+        "Game mapping limit reached."
+    );
+    let bytes = serde_json::to_vec_pretty(file)
+        .map_err(|_| anyhow::anyhow!("Game mapping could not be encoded."))?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MANIFEST_LIMIT,
+        "Game mapping file is too large."
+    );
+    crate::config::atomic_write(path, &bytes)
+        .map_err(|_| anyhow::anyhow!("Game mapping could not be saved; try again."))?;
+    MANUAL_MAPPING_REVISION.fetch_add(1, Ordering::Release);
+    Ok(())
+}
+
+/// Register an explicitly selected local game executable or replace its title.
+/// Only the sanitized custom ID/title return to the UI/clip metadata.
+/// The executable path is stored exclusively in the private local mapping file.
+pub(crate) fn register_manual_game(
+    cache_root: &Path,
+    executable: &Path,
+    title: &str,
+) -> anyhow::Result<GameInfo> {
+    let title = literal_game_title(title).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Enter a game name of up to 96 characters, without paths or control characters."
+        )
+    })?;
+    let key = manual_executable_key(executable)
+        .ok_or_else(|| anyhow::anyhow!("Choose a local Windows game executable (.exe)."))?;
+    anyhow::ensure!(
+        valid_manual_executable(executable).is_some(),
+        "Choose a regular game executable, not a launcher, shortcut, DLL or invalid file."
+    );
+    let _lock = MANUAL_MAPPING_WRITE
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Game mapping is busy; try again."))?;
+    let (path, mut file) = load_manual_file(cache_root)?;
+    let mut matching = file
+        .games
+        .iter()
+        .filter(|entry| mapping_matches(entry, &key));
+    let id = if let Some(first) = matching.next() {
+        anyhow::ensure!(
+            valid_custom_id(&first.id) && matching.all(|entry| entry.id == first.id),
+            "Conflicting mappings exist for this game; remove them before adding it again."
+        );
+        first.id.clone()
+    } else {
+        uuid::Uuid::new_v4().simple().to_string()
+    };
+    anyhow::ensure!(!file.games.iter().any(|entry| {
+        !mapping_matches(entry, &key) && entry.id == id && entry.title != title
+    }), "This game's ID belongs to other executable mappings; remove this mapping before renaming it.");
+    file.games.retain(|entry| !mapping_matches(entry, &key));
+    file.games.push(CustomEntry {
+        path: Some(key),
+        package_family: None,
+        id: id.clone(),
+        title: title.into(),
+    });
+    save_manual_file(&path, &file)?;
+    Ok(GameInfo::new(format!("custom:{id}"), title))
+}
+
+/// Remove only the explicitly selected executable's local mapping.
+/// Clips, artwork, package mappings and every unrelated entry are preserved.
+pub(crate) fn remove_manual_game(cache_root: &Path, executable: &Path) -> anyhow::Result<()> {
+    let key = manual_executable_key(executable)
+        .ok_or_else(|| anyhow::anyhow!("Choose a local Windows game executable (.exe)."))?;
+    let _lock = MANUAL_MAPPING_WRITE
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Game mapping is busy; try again."))?;
+    let (path, mut file) = load_manual_file(cache_root)?;
+    let before = file.games.len();
+    file.games.retain(|entry| !mapping_matches(entry, &key));
+    anyhow::ensure!(
+        file.games.len() != before,
+        "No manual mapping exists for this game."
+    );
+    save_manual_file(&path, &file)
+}
+
 fn insert_unambiguous(map: &mut HashMap<String, Option<GameInfo>>, key: String, game: GameInfo) {
     map.entry(key)
         .and_modify(|current| {
@@ -1204,12 +1590,7 @@ impl CustomEntries {
         let mut entries = Self::default();
         for entry in file.games {
             let id = entry.id.as_str();
-            if id.is_empty()
-                || id.len() > 64
-                || !id.bytes().all(|c| {
-                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_')
-                })
-            {
+            if !valid_custom_id(id) {
                 continue;
             }
             let Some(title) = literal_game_title(&entry.title) else {
@@ -1254,13 +1635,16 @@ impl CustomEntries {
 }
 impl CustomCache {
     fn classify(&mut self, image: &Path, family: Option<&str>, now: Instant) -> Option<GameInfo> {
-        if self
-            .checked
-            .is_none_or(|t| now.duration_since(t) >= CACHE_TTL)
+        let revision = MANUAL_MAPPING_REVISION.load(Ordering::Acquire);
+        if self.revision != revision
+            || self
+                .checked
+                .is_none_or(|t| now.duration_since(t) >= CACHE_TTL)
         {
+            self.revision = revision;
             self.entries = crate::config::Paths::discover()
                 .ok()
-                .and_then(|paths| read_local_metadata(&paths.local.join("game-mappings.json")))
+                .and_then(|paths| read_local_metadata(&paths.local.join(MANUAL_MAPPING_FILE)))
                 .and_then(|bytes| CustomEntries::parse(&bytes))
                 .unwrap_or_default();
             self.checked = Some(now);
@@ -2045,6 +2429,111 @@ mod tests {
         .unwrap();
         assert!(read_steam_manifest(dir.path(), OsStr::new("SharedInstall")).is_none());
     }
+    #[test]
+    fn manual_mapping_register_replace_remove_preserves_other_entries_and_privacy(
+    ) -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join(MANUAL_MAPPING_FILE);
+        let executable = root.path().join("SyntheticGame.exe");
+        // Use the current test executable, not any installed private game.
+        let test_binary = std::env::current_exe()?;
+        if fs::hard_link(&test_binary, &executable).is_err() {
+            fs::copy(&test_binary, &executable)?;
+        }
+        fs::write(
+            &path,
+            br#"{"games":[{"path":"C:\\Synthetic\\Other.exe","id":"other","title":"Other Game"}]}"#,
+        )?;
+        let game = register_manual_game(root.path(), &executable, "A Synthetic Game")?;
+        assert!(game.id.starts_with("custom:"));
+        assert_eq!(game.title, "A Synthetic Game");
+        let serialized = serde_json::to_string(&game)?;
+        assert!(!serialized.contains("SyntheticGame.exe"));
+        assert!(!serialized.contains(executable.file_name().unwrap().to_string_lossy().as_ref()));
+        let updated = register_manual_game(root.path(), &executable, "Updated Game")?;
+        assert_eq!(game.id, updated.id);
+        let contents = fs::read(&path)?;
+        let entries = CustomEntries::parse(&contents).unwrap();
+        assert_eq!(entries.lookup(&executable, None), Some(updated));
+        assert_eq!(
+            entries
+                .lookup(Path::new(r"C:\Synthetic\Other.exe"), None)
+                .unwrap()
+                .title,
+            "Other Game"
+        );
+        remove_manual_game(root.path(), &executable)?;
+        let entries = CustomEntries::parse(&fs::read(path)?).unwrap();
+        assert!(entries.lookup(&executable, None).is_none());
+        assert_eq!(
+            entries
+                .lookup(Path::new(r"C:\Synthetic\Other.exe"), None)
+                .unwrap()
+                .title,
+            "Other Game"
+        );
+        assert!(executable.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn manual_mapping_rejects_bad_paths_bad_pe_and_preserves_malformed_files() -> anyhow::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let invalid = root.path().join("Invalid.exe");
+        fs::write(&invalid, b"MZfake")?;
+        for path in [
+            Path::new("not-absolute.exe"),
+            Path::new(r"\\server\share\app.exe"),
+            Path::new(r"C:\games\..\app.exe"),
+            &invalid,
+        ] {
+            assert!(register_manual_game(root.path(), path, "Game").is_err());
+        }
+        assert!(register_manual_game(root.path(), &invalid, "Private/Path").is_err());
+        let executable = root.path().join("SyntheticGame.exe");
+        let test_binary = std::env::current_exe()?;
+        if fs::hard_link(&test_binary, &executable).is_err() {
+            fs::copy(&test_binary, &executable)?;
+        }
+        let malformed = root.path().join(MANUAL_MAPPING_FILE);
+        fs::write(&malformed, b"{broken")?;
+        assert!(register_manual_game(root.path(), &executable, "Game").is_err());
+        assert!(remove_manual_game(root.path(), &executable).is_err());
+        assert_eq!(fs::read(malformed)?, b"{broken");
+        Ok(())
+    }
+
+    #[test]
+    fn process_identity_is_owned_and_liveness_works_for_self() {
+        let process = ForegroundProcess::open(std::process::id()).unwrap();
+        assert_eq!(process.pid, std::process::id());
+        assert!(process.alive());
+        assert!(process.image.is_absolute());
+        fn send_sync<T: Send + Sync>() {}
+        send_sync::<ForegroundProcess>();
+    }
+
+    #[test]
+    fn clear_game_discards_confirmed_and_tentative_metadata() {
+        let mut detector = Detector::default();
+        let t = Instant::now();
+        let game = GameInfo::new("roblox", "Roblox");
+        detector.observe(Some(game.clone()), t);
+        detector.observe(Some(game), t + POLL_INTERVAL);
+        detector.icon_source = Some(PathBuf::from(r"C:\Synthetic\Example.exe"));
+        detector.observe(
+            Some(GameInfo::new("new-game", "New Game")),
+            t + POLL_INTERVAL * 2,
+        );
+        detector.clear_game();
+        assert_eq!(detector.current, GameInfo::default());
+        assert!(detector.pending.is_none());
+        assert!(detector.last_game.is_none());
+        assert!(detector.icon_source.is_none());
+        assert!(detector.confirmed_process.is_none());
+    }
+
     #[test]
     fn stable_game_survives_short_alt_tab_then_expires() {
         let mut detector = Detector::default();

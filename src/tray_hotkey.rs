@@ -55,7 +55,8 @@ pub enum Update {
     Paused(bool),
     Hotkey(String),
     Buffer {
-        seconds: u8,
+        seconds: u32,
+        target_seconds: u32,
         recording: bool,
     },
     Drive(String),
@@ -211,7 +212,7 @@ pub fn run_with_studio(
     let status = MenuItem::new("Starting clip buffer...", false, None);
     let destination = MenuItem::new("Drive destination: not selected", false, None);
     let pause = MenuItem::new("Pause Buffer", true, None);
-    let clip = MenuItem::new("Clip Last 30s", true, None);
+    let clip = MenuItem::new("Save replay", true, None);
     let connect = MenuItem::new("Connect Google Drive", true, None);
     let pick = MenuItem::new("Select Drive Destination Folder", true, None);
     let clips = MenuItem::new("Open Clips Folder", true, None);
@@ -254,7 +255,7 @@ pub fn run_with_studio(
     match swap_hotkey(&manager, &mut current, config_hotkey) {
         Ok(()) => {
             clip.set_text(format!(
-                "Clip Last 30s ({})",
+                "Save replay ({})",
                 menu_label(config_hotkey.trim(), 48)
             ));
             if let Some(d) = &dashboard {
@@ -403,7 +404,11 @@ pub fn run_with_studio(
                         "Pause Buffer"
                     });
                 }
-                Ok(Update::Buffer { seconds, recording }) => {
+                Ok(Update::Buffer {
+                    seconds,
+                    target_seconds,
+                    recording,
+                }) => {
                     if let Some(b) = &studio {
                         if let Ok(mut l) = b.live.lock() {
                             l.seconds = u32::from(seconds);
@@ -411,7 +416,7 @@ pub fn run_with_studio(
                         }
                     }
                     if let Some(d) = &dashboard {
-                        d.buffer(seconds, recording);
+                        d.buffer(seconds, target_seconds, recording);
                     }
                 }
                 Ok(Update::Drive(mode)) => {
@@ -429,10 +434,7 @@ pub fn run_with_studio(
                     let result =
                         swap_hotkey(&manager, &mut current, &request).map_err(|e| e.to_string());
                     if result.is_ok() {
-                        clip.set_text(format!(
-                            "Clip Last 30s ({})",
-                            menu_label(request.trim(), 48)
-                        ));
+                        clip.set_text(format!("Save replay ({})", menu_label(request.trim(), 48)));
                         if let Some(d) = &dashboard {
                             d.hotkey(request.trim());
                         }
@@ -448,7 +450,7 @@ pub fn run_with_studio(
                     match swap_hotkey(&manager, &mut current, &request) {
                         Ok(()) => {
                             clip.set_text(format!(
-                                "Clip Last 30s ({})",
+                                "Save replay ({})",
                                 menu_label(request.trim(), 48)
                             ));
                             if let Some(d) = &dashboard {
@@ -496,8 +498,8 @@ pub fn run_with_studio(
 pub fn preview_dashboard() -> Result<()> {
     let (tx, mut actions) = tokio::sync::mpsc::unbounded_channel();
     let d = Dashboard::new(tx)?;
-    d.status("Preview only â€¢ No recording or uploads");
-    d.buffer(30, true);
+    d.status("Preview only Ã¢â‚¬Â¢ No recording or uploads");
+    d.buffer(30, 30, true);
     d.paused(false);
     d.drive("Local only");
     d.destination("Not selected");
@@ -523,7 +525,7 @@ pub fn preview_dashboard() -> Result<()> {
                 Action::Clip => d.status("Preview: clip saved locally"),
                 Action::TogglePause => {
                     d.paused(true);
-                    d.buffer(0, false);
+                    d.buffer(0, 30, false);
                     d.status("Preview: replay buffer paused")
                 }
                 Action::Quit => return Ok(()),

@@ -80,17 +80,28 @@ enum Sort {
     Oldest,
     Name,
     Size,
+    Longest,
+    Shortest,
 }
 
 impl Sort {
-    const OPTIONS: [Self; 4] = [Self::Newest, Self::Oldest, Self::Name, Self::Size];
+    const OPTIONS: [Self; 6] = [
+        Self::Newest,
+        Self::Oldest,
+        Self::Name,
+        Self::Size,
+        Self::Longest,
+        Self::Shortest,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::Newest => "Newest",
             Self::Oldest => "Oldest",
             Self::Name => "Title A–Z",
-            Self::Size => "Largest",
+            Self::Size => "Largest file",
+            Self::Longest => "Longest clip",
+            Self::Shortest => "Shortest clip",
         }
     }
 
@@ -101,6 +112,8 @@ impl Sort {
                 Self::Oldest => a.saved_at.cmp(&b.saved_at),
                 Self::Name => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
                 Self::Size => b.bytes.cmp(&a.bytes),
+                Self::Longest => b.duration_ms.cmp(&a.duration_ms),
+                Self::Shortest => a.duration_ms.cmp(&b.duration_ms),
             };
             order.then_with(|| a.id.cmp(&b.id))
         });
@@ -110,6 +123,7 @@ impl Sort {
 #[derive(Default)]
 pub struct LibraryView {
     search: String,
+    manual_game_title: String,
     game_filter: String,
     filter: Filter,
     sort: Sort,
@@ -128,12 +142,89 @@ impl LibraryView {
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
     }
 
-    pub(super) fn show_games(&mut self, ui: &mut Ui, snapshot: &Snapshot) -> Option<String> {
+    pub(super) fn show_home(
+        &mut self,
+        ui: &mut Ui,
+        snapshot: &Snapshot,
+        tx: &Sender<UiCommand>,
+    ) -> (Option<String>, bool) {
+        self.cache.drain(ui.ctx());
+        let mut selected = None;
+        let mut browse = false;
+        egui::ScrollArea::vertical().id_salt("home-content").auto_shrink([false, false]).show(ui, |ui| {
+            theme::section_title(ui, "Home", "Your instant replays, ready whenever you play.");
+            theme::card().show(ui, |ui| {
+                ui.label(RichText::new(if snapshot.paused { "Replay paused" } else if snapshot.recording { "Replay recording" } else { "Waiting for a capture target" }).strong().size(17.).color(theme::tone(INK)));
+                ui.label(RichText::new(&snapshot.status).color(theme::tone(MUTED)));
+                let target = snapshot.buffer_seconds.max(1);
+                let buffered = snapshot.buffered_seconds.min(target);
+                ui.add(egui::ProgressBar::new(buffered as f32 / target as f32).text(format!("{buffered} / {target} seconds buffered")));
+                ui.label(RichText::new(format!("Save the preceding replay with {}", snapshot.hotkey)).color(theme::tone(MUTED)).small());
+            });
+            ui.add_space(16.);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Recent clips").strong().size(20.).color(theme::tone(INK)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    browse = ui.button("View library").clicked();
+                });
+            });
+            ui.add_space(7.);
+            let now = Instant::now();
+            self.requested.retain(|_, until| *until > now);
+            let mut recent: Vec<_> = snapshot.clips.iter().collect();
+            Sort::Newest.arrange(&mut recent);
+            if recent.is_empty() {
+                theme::card().show(ui, |ui| {
+                    ui.label(RichText::new("Your first clip will appear here").strong());
+                    ui.label("Start a game, wait for the buffer to fill, then use your clipping hotkey.");
+                });
+            } else {
+                for clip in recent.into_iter().take(6) {
+                    ui.push_id(("home", &clip.id), |ui| {
+                        if clip.local && clip.thumbnail.is_none() && !self.requested.contains_key(&clip.id)
+                            && self.next_request.is_none_or(|due| now >= due) {
+                            if tx.send(UiCommand::PrepareThumbnail(clip.id.clone())).is_ok() {
+                                self.requested.insert(clip.id.clone(), now + Duration::from_secs(60));
+                            }
+                            self.next_request = Some(now + Duration::from_millis(150));
+                        }
+                        let texture = self.cache.get(clip.thumbnail.as_deref(), ui.ctx());
+                        if list_tile(ui, clip, texture, ui.available_width()).clicked() {
+                            selected = Some(clip.id.clone());
+                        }
+                    });
+                    ui.add_space(6.);
+                }
+            }
+        });
+        (selected, browse)
+    }
+
+    pub(super) fn show_games(
+        &mut self,
+        ui: &mut Ui,
+        snapshot: &Snapshot,
+        tx: &Sender<UiCommand>,
+    ) -> Option<String> {
         theme::section_title(
             ui,
             "Games",
             "Your saved replays, grouped by the game detected at capture time.",
         );
+        ui.collapsing("Add an unrecognized game", |ui| {
+            ui.label("Choose the game's executable so future recordings can be categorized automatically. The custom label applies whenever that executable is active, not only to a particular level or Roblox experience. Removing it never deletes existing clips.");
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.manual_game_title).char_limit(100).hint_text("Game name"));
+                let title = self.manual_game_title.trim();
+                if ui.add_enabled(!title.is_empty() && !title.chars().any(|ch| ch.is_control()), egui::Button::new("Choose executable")).clicked() {
+                    send(tx, UiCommand::RegisterManualGame { title: title.into() });
+                }
+                if ui.button("Remove manual game").clicked() {
+                    send(tx, UiCommand::RemoveManualGame);
+                }
+            });
+        });
+        ui.add_space(8.);
         let mut groups = std::collections::BTreeMap::<&str, (&str, usize)>::new();
         for clip in &snapshot.clips {
             let group = groups

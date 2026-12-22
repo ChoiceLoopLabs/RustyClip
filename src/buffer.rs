@@ -11,7 +11,7 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use tempfile::{Builder, TempDir};
 use tracing::{info, warn};
@@ -26,8 +26,10 @@ const MAX_VIDEO_PACKET_GAP: f64 = 0.50;
 const MAX_AUDIO_PACKET_GAP: f64 = 0.25;
 const MAX_TRACK_EDGE_GAP: f64 = 0.35;
 const MAX_TRACK_SPAN_LOSS: f64 = 0.50;
-const PACKET_PROBE_LIMIT: u64 = 4 * 1024 * 1024;
-const MAX_VALIDATION_PACKETS: usize = 100_000;
+const PACKET_PROBE_LIMIT: u64 = 8 * 1024 * 1024;
+const MAX_VALIDATION_PACKETS: usize = 180_000;
+const DISK_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -37,6 +39,13 @@ pub struct RecorderOptions {
     pub encoder: String,
     pub capture_backend: String,
     pub output_index: u32,
+    pub capture_window_title: Option<String>,
+    pub capture_window_exe: Option<String>,
+    #[serde(default)]
+    pub output_width: Option<u32>,
+    #[serde(default)]
+    pub output_height: Option<u32>,
+    pub buffer_disk_cap_mib: u64,
     pub fps: u32,
     pub buffer_seconds: u32,
     pub segment_seconds: u32,
@@ -46,7 +55,8 @@ pub struct RecorderOptions {
     pub offset_y: i32,
     pub video_bitrate_kbps: u32,
     pub system_audio: bool,
-    /// False for older configs. New example profiles opt in to all active playback outputs.
+    /// Absent in older serialized configs means legacy default playback only.
+    #[serde(default)]
     pub system_audio_all_outputs: bool,
     pub system_audio_device: Option<String>,
     pub system_audio_volume: f32,
@@ -64,6 +74,11 @@ impl Default for RecorderOptions {
             encoder: "auto".into(),
             capture_backend: "auto".into(),
             output_index: 0,
+            capture_window_title: None,
+            capture_window_exe: None,
+            output_width: Some(1920),
+            output_height: Some(1080),
+            buffer_disk_cap_mib: 2048,
             fps: 60,
             buffer_seconds: DEFAULT_BUFFER_SECONDS,
             segment_seconds: 2,
@@ -73,7 +88,7 @@ impl Default for RecorderOptions {
             offset_y: 0,
             video_bitrate_kbps: 14_000,
             system_audio: true,
-            system_audio_all_outputs: false,
+            system_audio_all_outputs: true,
             system_audio_device: None,
             system_audio_volume: 1.0,
             mic_volume: 1.0,
@@ -85,13 +100,30 @@ impl Default for RecorderOptions {
 }
 
 impl RecorderOptions {
+    pub fn estimated_ring_bytes(&self) -> u64 {
+        // HLS retention includes current/retired segment; allow 25% container and VBV overhead.
+        (u64::from(self.video_bitrate_kbps) + 480)
+            * 1000
+            * (u64::from(self.buffer_seconds) + 3 * u64::from(self.segment_seconds))
+            / 8
+            * 5
+            / 4
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             matches!(
                 self.encoder.as_str(),
-                "auto" | "h264_nvenc" | "hevc_nvenc" | "h264_qsv" | "hevc_qsv" | "libx264"
+                "auto"
+                    | "h264_nvenc"
+                    | "hevc_nvenc"
+                    | "h264_qsv"
+                    | "hevc_qsv"
+                    | "h264_amf"
+                    | "hevc_amf"
+                    | "libx264"
             ),
-            "encoder must be auto, h264_nvenc, hevc_nvenc, h264_qsv, hevc_qsv or libx264"
+            "unsupported capture encoder"
         );
         ensure!(
             matches!(
@@ -101,31 +133,74 @@ impl RecorderOptions {
             "capture_backend must be auto, ddagrab or gdigrab"
         );
         ensure!(
-            self.output_index <= i32::MAX as u32
+            self.output_index <= 31
                 && (self.capture_backend != "gdigrab" || self.output_index == 0),
             "output_index requires the ddagrab backend"
         );
-        ensure!((15..=120).contains(&self.fps), "fps must be 15–120");
+        ensure!((15..=120).contains(&self.fps), "fps must be 15-120");
         ensure!(
-            matches!(self.segment_seconds, 2 | 3 | 5),
-            "segment_seconds must be 2, 3 or 5"
+            matches!(self.segment_seconds, 1 | 2 | 3 | 5),
+            "segment_seconds must be 1, 2, 3 or 5"
         );
         ensure!(
-            (10..=120).contains(&self.buffer_seconds)
+            (10..=300).contains(&self.buffer_seconds)
                 && self.buffer_seconds.is_multiple_of(self.segment_seconds),
-            "buffer_seconds must be 10-120 and divisible by segment_seconds"
+            "buffer_seconds must be 10-300 and divisible by segment_seconds"
         );
         ensure!(
             (1_000..=100_000).contains(&self.video_bitrate_kbps),
-            "video_bitrate_kbps must be 1000–100000"
+            "video_bitrate_kbps must be 1000-100000"
         );
+        ensure!(
+            (256..=32768).contains(&self.buffer_disk_cap_mib),
+            "rolling disk cap must be 256-32768 MiB"
+        );
+        ensure!(
+            self.estimated_ring_bytes() <= self.buffer_disk_cap_mib * MIB,
+            "rolling disk cap too low for the selected duration and bitrate"
+        );
+        match (self.output_width, self.output_height) {
+            (None, None) => {}
+            (Some(w), Some(h)) => ensure!(
+                (128..=7680).contains(&w) && (128..=4320).contains(&h) && w % 2 == 0 && h % 2 == 0,
+                "output dimensions must be even and within 128x128-7680x4320"
+            ),
+            _ => bail!("set both output dimensions, or neither for native resolution"),
+        }
+        match (&self.capture_window_title, &self.capture_window_exe) {
+            (None, None) => {}
+            (Some(title), Some(exe)) => {
+                ensure!(
+                    !title.trim().is_empty()
+                        && title.encode_utf16().count() <= 256
+                        && !title.chars().any(char::is_control),
+                    "invalid window title"
+                );
+                ensure!(
+                    !exe.trim().is_empty()
+                        && exe.encode_utf16().count() <= 128
+                        && exe.to_ascii_lowercase().ends_with(".exe")
+                        && !exe.chars().any(|c| c.is_control()
+                            || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')),
+                    "window executable must be a basename ending in .exe"
+                );
+                ensure!(
+                    self.output_index == 0
+                        && self.capture_backend != "ddagrab"
+                        && self.width.is_none()
+                        && self.height.is_none(),
+                    "window capture requires GDI, monitor index 0 and no desktop crop"
+                );
+            }
+            _ => bail!("window capture requires exact title AND executable basename"),
+        }
         match (self.width, self.height) {
             (Some(w), Some(h)) => ensure!(
                 (128..=7_680).contains(&w)
                     && (128..=4_320).contains(&h)
                     && w % 2 == 0
                     && h % 2 == 0,
-                "capture width and height must be even and within 128x128–7680x4320"
+                "capture width and height must be even and within 128x128-7680x4320"
             ),
             (None, None) => ensure!(
                 self.offset_x == 0 && self.offset_y == 0,
@@ -177,6 +252,7 @@ pub struct FfmpegRecorder {
     clips_dir: PathBuf,
     capture: Option<Capture>,
     candidates: Vec<(DesktopBackend, String)>,
+    recovery: RecoveryBudget,
     wanted: bool,
     mic_meter_supported: Option<bool>,
 }
@@ -187,10 +263,154 @@ enum DesktopBackend {
     Gdi,
 }
 
+// A recorder session gets only one automatic retry of any established pair.
+// A manual Pause/Resume or settings change starts a fresh budget.
+#[derive(Default)]
+struct RecoveryBudget {
+    retried: Vec<(DesktopBackend, String)>,
+    rejected: Vec<(DesktopBackend, String)>,
+    exhausted: bool,
+}
+impl RecoveryBudget {
+    fn retry_once(&mut self, backend: DesktopBackend, encoder: &str) -> bool {
+        if self
+            .retried
+            .iter()
+            .any(|(b, e)| *b == backend && e == encoder)
+        {
+            return false;
+        }
+        self.retried.push((backend, encoder.to_owned()));
+        true
+    }
+    fn reject(&mut self, backend: DesktopBackend, encoder: &str) {
+        if self.available(backend, encoder) {
+            self.rejected.push((backend, encoder.to_owned()));
+        }
+    }
+    fn available(&self, backend: DesktopBackend, encoder: &str) -> bool {
+        !self
+            .rejected
+            .iter()
+            .any(|(b, e)| *b == backend && e == encoder)
+    }
+}
+
+// Track monotonic media progress, not the wall-clock mtime of a playlist.
+// FFmpeg writes a `.ts.tmp` while a segment is in progress. Byte growth alone
+// cannot grant unlimited grace: finalized video must eventually advance.
+struct CaptureProgress {
+    finalized: Option<u64>,
+    finalized_at: Instant,
+    pending: Option<(u64, u64)>,
+    pending_at: Instant,
+    sampled_at: Option<Instant>,
+}
+impl CaptureProgress {
+    fn new(now: Instant) -> Self {
+        Self {
+            finalized: None,
+            finalized_at: now,
+            pending: None,
+            pending_at: now,
+            sampled_at: None,
+        }
+    }
+    fn observe(&mut self, now: Instant, finalized: Option<u64>, pending: Option<(u64, u64)>) {
+        if let Some(index) = finalized {
+            if self.finalized.is_none_or(|old| index > old) {
+                self.finalized = Some(index);
+                self.finalized_at = now;
+            }
+        }
+        if let Some((index, len)) = pending
+            .filter(|(index, len)| *len > 0 && self.finalized.is_none_or(|done| *index > done))
+        {
+            if self.pending.is_none_or(|(old_index, old_len)| {
+                index > old_index || (index == old_index && len > old_len)
+            }) {
+                self.pending = Some((index, len));
+                self.pending_at = now;
+            }
+        }
+    }
+    fn sample(&mut self, now: Instant, path: &Path) {
+        if self
+            .sampled_at
+            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.sampled_at = Some(now);
+        let (finalized, pending) = read_progress(path);
+        self.observe(now, finalized, pending);
+    }
+    fn stalled(&self, now: Instant, segment_seconds: u32) -> bool {
+        let soft = Duration::from_secs(u64::from(segment_seconds) * 3 + 5);
+        let age = now.saturating_duration_since(self.finalized_at);
+        let hardware_grace = (soft * 2).max(Duration::from_secs(25));
+        let growing = self
+            .pending
+            .is_some_and(|(index, _)| self.finalized.is_none_or(|done| index > done))
+            && now.saturating_duration_since(self.pending_at) <= Duration::from_secs(5);
+        age > soft && (!growing || age >= hardware_grace)
+    }
+}
+fn segment_index(name: &str, suffix: &str) -> Option<u64> {
+    let digits = name.strip_prefix("seg_")?.strip_suffix(suffix)?;
+    if !(9..=20).contains(&digits.len()) || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+fn read_progress(path: &Path) -> (Option<u64>, Option<(u64, u64)>) {
+    let finalized = (|| {
+        let mut bytes = Vec::new();
+        File::open(path.join(PLAYLIST))
+            .ok()?
+            .take(128 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > 128 * 1024 {
+            return None;
+        }
+        let text = std::str::from_utf8(&bytes).ok()?;
+        let list = parse_playlist(text).ok()?;
+        segment_index(&list.last()?.filename, ".ts")
+    })();
+    let mut pending = None;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.take(1024).flatten() {
+            let name = entry.file_name();
+            let Some(index) = name.to_str().and_then(|n| segment_index(n, ".ts.tmp")) else {
+                continue;
+            };
+            if finalized.is_some_and(|done| index <= done) {
+                continue;
+            }
+            let Ok(meta) = entry.path().symlink_metadata() else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let value = (index, meta.len());
+            if pending.is_none_or(|old| value > old) {
+                pending = Some(value);
+            }
+        }
+    }
+    (finalized, pending)
+}
+
 struct Capture {
     dir: TempDir,
     child: Option<Child>,
     started_at: Instant,
+    progress: CaptureProgress,
+    last_guard_check: Instant,
+    source_window: Option<WindowIdentity>,
+    display_size: Option<(u32, u32)>,
     audio: Vec<String>,
     loopback: Option<AudioBridge>,
     mic_meter: Option<MicMeter>,
@@ -251,6 +471,7 @@ impl FfmpegRecorder {
             clips_dir: absolute(clips_dir)?,
             capture: None,
             candidates: Vec::new(),
+            recovery: RecoveryBudget::default(),
             wanted: false,
             mic_meter_supported: None,
         })
@@ -285,37 +506,56 @@ impl FfmpegRecorder {
         self.spawn_capture_inner(backend, audio, encoder, false)
     }
 
-    fn spawn_capture_inner(
+    fn output_filter(&self) -> String {
+        match (self.opts.output_width, self.opts.output_height) {
+            (Some(w), Some(h)) => format!("scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=nv12"),
+            _ => "format=nv12".into(),
+        }
+    }
+
+    fn capture_command(
         &self,
         backend: DesktopBackend,
         audio: &[String],
         encoder: &str,
         enable_mic_meter: bool,
-    ) -> Result<Capture> {
-        let dir = Builder::new()
-            .prefix("rolling-")
-            .tempdir_in(&self.buffer_root)
-            .context("create capture session")?;
-        let log = File::create(dir.path().join("capture.stderr"))?;
+        source_window: Option<WindowIdentity>,
+    ) -> Result<Command> {
+        ensure!(
+            self.opts.capture_window_title.is_some() == source_window.is_some(),
+            "selected window was not resolved"
+        );
+        if let Some(window) = source_window {
+            ensure!(
+                backend == DesktopBackend::Gdi && window.hwnd != 0,
+                "invalid GDI window capture identity"
+            );
+        }
         let mut cmd = quiet_command(&self.opts.ffmpeg_path);
-        cmd.current_dir(dir.path())
-            .args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+        // FFmpeg 9.1 moved thread_queue_size to the output/muxer. Do not pass
+        // it to any input; demux input scheduling uses its internal defaults.
         let mut filters = Vec::new();
         let audio_first = match backend {
             DesktopBackend::Gdi => {
-                cmd.args(["-thread_queue_size", "8", "-f", "gdigrab", "-framerate"])
+                cmd.args(["-f", "gdigrab", "-framerate"])
                     .arg(self.opts.fps.to_string());
-                let (w, h) = match (self.opts.width, self.opts.height) {
-                    (Some(w), Some(h)) => (w, h),
-                    _ => default_capture_size()?,
-                };
-                cmd.arg("-video_size").arg(format!("{w}x{h}"));
-                cmd.arg("-offset_x")
-                    .arg(self.opts.offset_x.to_string())
-                    .arg("-offset_y")
-                    .arg(self.opts.offset_y.to_string())
-                    .args(["-draw_mouse", "1", "-i", "desktop"]);
-                filters.push(String::from("[0:v:0]format=nv12[video]"));
+                if let Some(window) = source_window {
+                    cmd.args(["-draw_mouse", "1", "-i"])
+                        .arg(format!("hwnd=0x{:x}", window.hwnd));
+                } else {
+                    let (w, h) = match (self.opts.width, self.opts.height) {
+                        (Some(w), Some(h)) => (w, h),
+                        _ => default_capture_size()?,
+                    };
+                    cmd.arg("-video_size").arg(format!("{w}x{h}"));
+                    cmd.arg("-offset_x")
+                        .arg(self.opts.offset_x.to_string())
+                        .arg("-offset_y")
+                        .arg(self.opts.offset_y.to_string())
+                        .args(["-draw_mouse", "1", "-i", "desktop"]);
+                }
+                filters.push(format!("[0:v:0]{}[video]", self.output_filter()));
                 1
             }
             DesktopBackend::Dda => {
@@ -330,10 +570,10 @@ impl FfmpegRecorder {
                     ));
                 }
                 // NVENC can consume D3D11 textures directly. Other encoders use system-memory NV12.
-                let bridge = if encoder.ends_with("_nvenc") {
-                    ""
+                let bridge = if encoder.ends_with("_nvenc") && self.opts.output_width.is_none() {
+                    String::new()
                 } else {
-                    ",hwdownload,format=bgra,format=nv12"
+                    format!(",hwdownload,format=bgra,{}", self.output_filter())
                 };
                 filters.push(format!("{device}{bridge}[video]"));
                 0
@@ -343,8 +583,6 @@ impl FfmpegRecorder {
         if use_loopback {
             // Fixed raw PCM format; the inherited pipe carries only local system audio.
             cmd.args([
-                "-thread_queue_size",
-                "8",
                 "-probesize",
                 "32",
                 "-analyzeduration",
@@ -360,16 +598,8 @@ impl FfmpegRecorder {
             ]);
         }
         for name in audio {
-            cmd.args([
-                "-thread_queue_size",
-                "96",
-                "-f",
-                "dshow",
-                "-rtbufsize",
-                "8M",
-                "-i",
-            ])
-            .arg(format!("audio={name}"));
+            cmd.args(["-f", "dshow", "-rtbufsize", "8M", "-i"])
+                .arg(format!("audio={name}"));
         }
         let mut audio_count = 0usize;
         if use_loopback {
@@ -445,7 +675,35 @@ impl FfmpegRecorder {
                 "-hls_segment_filename",
                 "seg_%09d.ts",
                 PLAYLIST,
-            ])
+            ]);
+        Ok(cmd)
+    }
+
+    fn spawn_capture_inner(
+        &self,
+        backend: DesktopBackend,
+        audio: &[String],
+        encoder: &str,
+        enable_mic_meter: bool,
+    ) -> Result<Capture> {
+        let dir = Builder::new()
+            .prefix("rolling-")
+            .tempdir_in(&self.buffer_root)
+            .context("create capture session")?;
+        let log = File::create(dir.path().join("capture.stderr"))?;
+        let use_loopback = self.opts.system_audio;
+        let source_window = resolve_window(&self.opts)?;
+        let display_size = if backend == DesktopBackend::Gdi
+            && source_window.is_none()
+            && self.opts.width.is_none()
+        {
+            Some(default_capture_size()?)
+        } else {
+            None
+        };
+        let mut cmd =
+            self.capture_command(backend, audio, encoder, enable_mic_meter, source_window)?;
+        cmd.current_dir(dir.path())
             .stdin(if use_loopback {
                 Stdio::piped()
             } else {
@@ -519,7 +777,7 @@ impl FfmpegRecorder {
         info!(
             encoder,
             fps = self.opts.fps,
-            audio_inputs = audio_count,
+            audio_inputs = audio.len() + usize::from(use_loopback),
             system_audio = use_loopback,
             ?backend,
             "buffer started"
@@ -528,6 +786,10 @@ impl FfmpegRecorder {
             dir,
             child: Some(child),
             started_at: Instant::now(),
+            progress: CaptureProgress::new(Instant::now()),
+            last_guard_check: Instant::now(),
+            source_window,
+            display_size,
             audio: audio.to_vec(),
             loopback,
             mic_meter,
@@ -567,22 +829,36 @@ impl FfmpegRecorder {
         let Some(capture) = self.capture.as_mut() else {
             return Ok(false);
         };
+        if capture.last_guard_check.elapsed() >= Duration::from_secs(1) {
+            capture.last_guard_check = Instant::now();
+            let disk_ok =
+                check_rolling_disk(capture.dir.path(), self.opts.buffer_disk_cap_mib).is_ok();
+            let target_ok = capture
+                .source_window
+                .is_none_or(|old| resolve_window(&self.opts).is_ok_and(|new| new == Some(old)));
+            let display_ok = capture
+                .display_size
+                .is_none_or(|old| default_capture_size().is_ok_and(|new| new == old));
+            if !disk_ok || !target_ok || !display_ok {
+                // Stop and discard temporary buffer only. A selected window never falls back to the desktop.
+                capture.halt()?;
+                self.capture = None;
+                self.wanted = false;
+                warn!(disk_ok, target_ok, display_ok, "capture guard stopped session; explicit target or disk requirements no longer met");
+                return Ok(false);
+            }
+        }
         let Some(child) = capture.child.as_mut() else {
             return Ok(false);
         };
         let exited = child.try_wait()?.map(|s| format!("FFmpeg exited ({s})"));
-        let stalled = if exited.is_none() {
-            let age = capture.started_at.elapsed();
-            let limit = Duration::from_secs(u64::from(self.opts.segment_seconds) * 3 + 5);
-            let freshness = fs::metadata(capture.dir.path().join(PLAYLIST))
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-                .map_or(age, |lag| lag);
-            (age > limit && freshness > limit).then_some("FFmpeg stopped producing segments")
-        } else {
-            None
-        };
+        let now = Instant::now();
+        if exited.is_none() {
+            capture.progress.sample(now, capture.dir.path());
+        }
+        let stalled = (exited.is_none()
+            && capture.progress.stalled(now, self.opts.segment_seconds))
+        .then_some("FFmpeg stopped producing segments");
         let Some(reason) = exited.or_else(|| stalled.map(str::to_owned)) else {
             return Ok(true);
         };
@@ -591,40 +867,49 @@ impl FfmpegRecorder {
         let diagnostics =
             tail(&capture.dir.path().join("capture.stderr"), 8192).unwrap_or_default();
         let lower = diagnostics.to_lowercase();
-        let audio_problem =
-            stalled.is_some() || lower.contains("audio only device") || lower.contains("dshow");
+        let audio_problem = lower.contains("audio only device") || lower.contains("dshow");
         let encoder = capture.encoder.clone();
         let established = capture.started_at.elapsed()
             > Duration::from_secs(u64::from(self.opts.buffer_seconds) + 10);
         let metered = capture.mic_meter.is_some();
-        warn!(%reason, %diagnostics, %encoder, "capture interrupted");
+        warn!(%reason, %encoder, ?backend,
+            stderr_present=!diagnostics.trim().is_empty(),
+            finalized_index=?capture.progress.finalized,
+            finalized_age_ms=now.saturating_duration_since(capture.progress.finalized_at).as_millis() as u64,
+            pending_index=?capture.progress.pending.map(|(i,_)|i),
+            pending_bytes=?capture.progress.pending.map(|(_,len)|len),
+            pending_age_ms=now.saturating_duration_since(capture.progress.pending_at).as_millis() as u64,
+            "capture interrupted");
         capture.halt()?;
         self.capture = None;
         if self.wanted {
-            // If the optional meter might be responsible, try the same recorder
-            // without it once before dropping the user's actual microphone input.
-            if metered
+            // Optional-meter and explicit device failures still get a retry, but a
+            // generic slow video segment is not proof of an audio fault.
+            let meter_problem = metered
                 && (!established
-                    || stalled.is_some()
                     || lower.contains("astats")
                     || lower.contains("ametadata")
-                    || lower.contains("broken pipe"))
+                    || lower.contains("broken pipe"));
+            let explicit_audio_problem = !audio.is_empty() && audio_problem;
+            if (established || meter_problem || explicit_audio_problem)
+                && self.recovery.retry_once(backend, &encoder)
             {
-                self.mic_meter_supported = Some(false);
-                self.capture = Some(self.spawn_capture(backend, &audio, &encoder)?);
-                return Ok(true);
+                let mut retry_audio = audio.as_slice();
+                if meter_problem {
+                    self.mic_meter_supported = Some(false);
+                } else if explicit_audio_problem {
+                    retry_audio = &[];
+                    warn!("DirectShow input failed; retrying capture without disconnected DirectShow input");
+                }
+                match self.spawn_capture(backend, retry_audio, &encoder) {
+                    Ok(next) => {
+                        self.capture = Some(next);
+                        return Ok(true);
+                    }
+                    Err(_) => warn!(%encoder, ?backend, "same-pair capture retry could not launch"),
+                }
             }
-            // Recover a disconnected audio input first, without changing video quality.
-            if !audio.is_empty() && audio_problem {
-                self.capture = Some(self.spawn_capture(backend, &[], &encoder)?);
-                return Ok(true);
-            }
-            // An established session might have lost its display during Alt+Tab,
-            // resolution changes or a driver reset. Retry the same successful pair once.
-            if established {
-                self.capture = Some(self.spawn_capture(backend, &audio, &encoder)?);
-                return Ok(true);
-            }
+            self.recovery.reject(backend, &encoder);
             if let Some(idx) = self
                 .candidates
                 .iter()
@@ -633,16 +918,23 @@ impl FfmpegRecorder {
                 self.candidates.drain(..=idx);
             }
             for (next_backend, next_encoder) in self.candidates.clone() {
+                if !self.recovery.available(next_backend, &next_encoder) {
+                    continue;
+                }
                 match self.spawn_capture(next_backend, &audio, &next_encoder) {
                     Ok(next) => {
                         self.capture = Some(next);
+                        info!(encoder=%next_encoder,backend=?next_backend,"capture switched candidate at configured resolution and frame rate");
                         return Ok(true);
                     }
-                    Err(error) => {
-                        warn!(%error, encoder=%next_encoder, "capture candidate could not launch")
+                    Err(_) => {
+                        self.recovery.reject(next_backend, &next_encoder);
+                        warn!(encoder=%next_encoder,backend=?next_backend,"capture candidate could not launch");
                     }
                 }
             }
+            // Main's periodic start retry must not resurrect the failed pairs.
+            self.recovery.exhausted = true;
         }
         self.wanted = false;
         self.candidates.clear();
@@ -651,6 +943,7 @@ impl FfmpegRecorder {
 
     fn discover_candidates(&self) -> Vec<(DesktopBackend, String)> {
         let backends: &[DesktopBackend] = match self.opts.capture_backend.as_str() {
+            _ if self.opts.capture_window_title.is_some() => &[DesktopBackend::Gdi],
             "gdigrab" => &[DesktopBackend::Gdi],
             "ddagrab" => &[DesktopBackend::Dda],
             _ if self.opts.output_index != 0 => &[DesktopBackend::Dda],
@@ -692,12 +985,21 @@ impl FfmpegRecorder {
         self.capture.as_ref()?.loopback.as_ref()?.peak()
     }
 
+    pub fn recovery_exhausted(&self) -> bool {
+        self.recovery.exhausted
+    }
+
+    pub fn loopback_status(&self) -> Option<(u32, bool)> {
+        let loopback = self.capture.as_ref()?.loopback.as_ref()?;
+        Some((loopback.active_outputs(), loopback.output_limit_reached()))
+    }
+
     pub fn mic_audio_level(&self) -> Option<f32> {
         self.capture.as_ref()?.mic_meter.as_ref()?.peak()
     }
 
     /// Finalized, validated replay duration. Never reads clip pixels or audio samples.
-    pub fn buffered_seconds(&self) -> u8 {
+    pub fn buffered_seconds(&self) -> u32 {
         let needed = (self.opts.buffer_seconds / self.opts.segment_seconds) as usize;
         let mut best: f64 = 0.0;
         for session in self.capture.iter() {
@@ -708,13 +1010,13 @@ impl FfmpegRecorder {
                     if segments.len() >= needed
                         && seconds >= f64::from(self.opts.buffer_seconds) - DURATION_SHORT_TOLERANCE
                     {
-                        return self.opts.buffer_seconds as u8;
+                        return self.opts.buffer_seconds;
                     }
                 }
             }
         }
         best.floor()
-            .clamp(0.0, f64::from(self.opts.buffer_seconds - 1)) as u8
+            .clamp(0.0, f64::from(self.opts.buffer_seconds - 1)) as u32
     }
 
     fn available_snapshot(&self) -> Result<(TempDir, Vec<Segment>, String)> {
@@ -751,23 +1053,48 @@ impl ClipRecorder for FfmpegRecorder {
         if self.health_check()? {
             return Ok(());
         }
+        ensure!(
+            !self.recovery.exhausted,
+            "capture retries exhausted; pause/resume or lower capture load in Settings"
+        );
+        ensure!(
+            free_disk_bytes(&self.buffer_root)?
+                >= self
+                    .opts
+                    .estimated_ring_bytes()
+                    .saturating_add(DISK_RESERVE_BYTES),
+            "insufficient free disk space for selected rolling buffer"
+        );
+        // Preflight exact selected window before the hardware encoder probes.
+        resolve_window(&self.opts)?;
         let audio = self.available_audio();
         self.candidates = self.discover_candidates();
         for (backend, encoder) in self.candidates.clone() {
+            if !self.recovery.available(backend, &encoder) {
+                continue;
+            }
             match self.spawn_capture(backend, &audio, &encoder) {
                 Ok(capture) => {
                     self.capture = Some(capture);
                     self.wanted = true;
                     return Ok(());
                 }
-                Err(error) => warn!(%error, %encoder, "capture candidate could not launch"),
+                Err(_) => {
+                    self.recovery.reject(backend, &encoder);
+                    warn!(%encoder,?backend,"capture candidate could not launch");
+                }
             }
+        }
+        if !self.candidates.is_empty() {
+            self.recovery.exhausted = true;
         }
         bail!("no supported capture encoder/backend could start")
     }
 
     fn pause(&mut self) -> Result<()> {
         self.wanted = false;
+        self.recovery = RecoveryBudget::default();
+        self.candidates.clear();
         if let Some(capture) = self.capture.as_mut() {
             capture.halt()?;
         }
@@ -776,6 +1103,14 @@ impl ClipRecorder for FfmpegRecorder {
 
     fn clip(&mut self) -> Result<PathBuf> {
         let _ = self.health_check()?;
+        ensure!(
+            free_disk_bytes(&self.clips_dir)?
+                >= self
+                    .opts
+                    .estimated_ring_bytes()
+                    .saturating_add(DISK_RESERVE_BYTES),
+            "insufficient free disk space for replay export"
+        );
         let (frozen, chosen, encoder) = self.available_snapshot()?;
         let mut effective = self.opts.clone();
         effective.encoder = encoder;
@@ -1212,17 +1547,21 @@ fn encoder_preferences(requested: &str) -> Vec<&str> {
         [
             "hevc_nvenc",
             "hevc_qsv",
+            "hevc_amf",
             "h264_nvenc",
             "h264_qsv",
+            "h264_amf",
             "libx264",
         ]
     } else {
         [
             "h264_nvenc",
             "h264_qsv",
+            "h264_amf",
             "libx264",
             "h264_nvenc",
             "h264_qsv",
+            "h264_amf",
         ]
     };
     let mut list = Vec::new();
@@ -1263,6 +1602,8 @@ fn append_encoder_args(cmd: &mut Command, encoder: &str) {
             "-forced_idr",
             "1",
         ]);
+    } else if encoder.ends_with("_amf") {
+        cmd.args(["-usage", "lowlatency", "-quality", "speed", "-rc", "cbr"]);
     } else {
         cmd.args([
             "-preset",
@@ -1277,6 +1618,191 @@ fn append_encoder_args(cmd: &mut Command, encoder: &str) {
             "1",
         ]);
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct WindowIdentity {
+    hwnd: usize,
+    pid: u32,
+    width: u32,
+    height: u32,
+}
+
+#[cfg(windows)]
+fn resolve_window(opts: &RecorderOptions) -> Result<Option<WindowIdentity>> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HWND, LPARAM, RECT},
+        System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+        UI::WindowsAndMessaging::{
+            EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+            IsWindowVisible,
+        },
+    };
+    let (title, exe) = match (&opts.capture_window_title, &opts.capture_window_exe) {
+        (None, None) => return Ok(None),
+        (Some(title), Some(exe)) => (title, exe),
+        _ => bail!("window target requires title and executable"),
+    };
+    struct Search<'a> {
+        title: &'a str,
+        exe: &'a str,
+        found: Option<WindowIdentity>,
+        ambiguous: bool,
+        unavailable: bool,
+    }
+    unsafe extern "system" fn callback(hwnd: HWND, data: LPARAM) -> i32 {
+        let search = &mut *(data as *mut Search<'_>);
+        let mut title = [0u16; 258];
+        let n = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+        if n <= 0
+            || n as usize >= title.len() - 1
+            || String::from_utf16_lossy(&title[..n as usize]) != search.title
+        {
+            return 1;
+        }
+        let mut pid = 0u32;
+        if GetWindowThreadProcessId(hwnd, &mut pid) == 0 || pid == 0 {
+            return 1;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return 1;
+        }
+        let mut path = vec![0u16; 32768];
+        let mut size = path.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut size);
+        CloseHandle(process);
+        if ok == 0 || size == 0 || size as usize > path.len() {
+            return 1;
+        }
+        let name = String::from_utf16_lossy(&path[..size as usize]);
+        let basename = name.rsplit(['\\', '/']).next().unwrap_or("");
+        if !basename.eq_ignore_ascii_case(search.exe) {
+            return 1;
+        }
+        if search.found.is_some() || search.unavailable {
+            search.ambiguous = true;
+            return 0;
+        }
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if hwnd.is_null()
+            || IsWindowVisible(hwnd) == 0
+            || IsIconic(hwnd) != 0
+            || GetClientRect(hwnd, &mut rect) == 0
+            || rect.right <= rect.left
+            || rect.bottom <= rect.top
+        {
+            search.unavailable = true;
+            return 1;
+        }
+        let mut pid_after = 0u32;
+        if GetWindowThreadProcessId(hwnd, &mut pid_after) == 0 || pid_after != pid {
+            search.unavailable = true;
+            return 1;
+        }
+        search.found = Some(WindowIdentity {
+            hwnd: hwnd as usize,
+            pid,
+            width: (rect.right - rect.left) as u32,
+            height: (rect.bottom - rect.top) as u32,
+        });
+        1
+    }
+    let mut search = Search {
+        title,
+        exe,
+        found: None,
+        ambiguous: false,
+        unavailable: false,
+    };
+    // EnumWindows is synchronous; pointer remains valid until callback returns.
+    let success =
+        unsafe { EnumWindows(Some(callback), (&mut search as *mut Search<'_>) as LPARAM) };
+    ensure!(!search.ambiguous, "selected window target is ambiguous");
+    ensure!(
+        success != 0 && !search.unavailable,
+        "selected window is hidden, minimized, or unavailable"
+    );
+    search
+        .found
+        .context("selected window is not available")
+        .map(Some)
+}
+/// Reuse the exact existing recorder resolver as the suggestion's fail-closed
+/// confirmation. No recorder is created or reconfigured here.
+#[cfg(windows)]
+pub(crate) fn verify_detected_window(title: &str, exe: &str, hwnd: usize, pid: u32) -> bool {
+    let opts = RecorderOptions {
+        capture_window_title: Some(title.into()),
+        capture_window_exe: Some(exe.into()),
+        capture_backend: "gdigrab".into(),
+        ..RecorderOptions::default()
+    };
+    opts.validate().is_ok()
+        && resolve_window(&opts).is_ok_and(|window| {
+            window.is_some_and(|window| window.hwnd == hwnd && window.pid == pid)
+        })
+}
+
+#[cfg(not(windows))]
+fn resolve_window(opts: &RecorderOptions) -> Result<Option<WindowIdentity>> {
+    ensure!(
+        opts.capture_window_title.is_none(),
+        "window capture is available on Windows only"
+    );
+    Ok(None)
+}
+
+#[cfg(windows)]
+fn free_disk_bytes(path: &Path) -> Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut available = 0u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    ensure!(ok != 0, "could not check recording volume free space");
+    Ok(available)
+}
+#[cfg(not(windows))]
+fn free_disk_bytes(_: &Path) -> Result<u64> {
+    bail!("free space check unsupported on this platform")
+}
+
+fn check_rolling_disk(path: &Path, cap_mib: u64) -> Result<()> {
+    ensure!(
+        free_disk_bytes(path)? >= DISK_RESERVE_BYTES,
+        "recording volume is low on space"
+    );
+    let mut total = 0u64;
+    for (i, entry) in fs::read_dir(path)?.enumerate() {
+        ensure!(i < 1024, "unexpected rolling buffer entry count");
+        let metadata = entry?.path().symlink_metadata()?;
+        ensure!(
+            metadata.file_type().is_file(),
+            "unexpected rolling buffer entry"
+        );
+        total = total.saturating_add(metadata.len());
+        ensure!(total <= cap_mib * MIB, "rolling buffer disk cap reached");
+    }
+    Ok(())
 }
 
 fn absolute(path: PathBuf) -> Result<PathBuf> {
@@ -1854,6 +2380,371 @@ mod tests {
         assert_eq!(worker.peak(), None);
     }
     #[test]
+    fn watchdog_tracks_monotonic_segment_progress() {
+        let t = Instant::now();
+        let mut p = CaptureProgress::new(t);
+        assert!(!p.stalled(t + Duration::from_secs(11), 2));
+        assert!(p.stalled(t + Duration::from_secs(12), 2));
+        p.observe(t + Duration::from_secs(12), Some(9), None);
+        assert!(!p.stalled(t + Duration::from_secs(23), 2));
+        // Repeated or backward segment numbers cannot refresh the timer.
+        p.observe(t + Duration::from_secs(24), Some(9), None);
+        p.observe(t + Duration::from_secs(24), Some(8), None);
+        assert!(p.stalled(t + Duration::from_secs(24), 2));
+        p.observe(t + Duration::from_secs(24), Some(10), None);
+        assert!(!p.stalled(t + Duration::from_secs(24), 2));
+    }
+
+    #[test]
+    fn watchdog_grace_requires_recent_real_pending_growth_and_has_hard_limit() {
+        let t = Instant::now();
+        let mut p = CaptureProgress::new(t);
+        p.observe(t, Some(3), Some((4, 100)));
+        p.observe(t + Duration::from_secs(10), Some(3), Some((4, 200)));
+        assert!(!p.stalled(t + Duration::from_secs(12), 2));
+        p.observe(t + Duration::from_secs(16), Some(3), Some((4, 200)));
+        assert!(p.stalled(t + Duration::from_secs(16), 2)); // same bytes are not progress
+        p.observe(t + Duration::from_secs(24), Some(3), Some((4, 300)));
+        assert!(!p.stalled(t + Duration::from_secs(24), 2));
+        p.observe(t + Duration::from_secs(25), Some(3), Some((4, 400)));
+        assert!(p.stalled(t + Duration::from_secs(25), 2)); // even continuous bytes must finalize eventually
+        p.observe(t + Duration::from_secs(25), Some(4), Some((5, 1)));
+        assert!(!p.stalled(t + Duration::from_secs(25), 2));
+    }
+
+    #[test]
+    fn watchdog_reads_only_bounded_owned_segment_progress() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join(PLAYLIST), fake_segments(3))?;
+        fs::write(root.path().join("seg_000000003.ts.tmp"), [0u8; 123])?;
+        fs::write(root.path().join("seg_000000001.ts.tmp"), [0u8; 222])?;
+        fs::write(root.path().join("unrelated.ts.tmp"), [0u8; 250])?;
+        assert_eq!(read_progress(root.path()), (Some(2), Some((3, 123))));
+        fs::write(
+            root.path().join(PLAYLIST),
+            "#EXTM3U\n#EXTINF:2,\n../seg_000000004.ts\n",
+        )?;
+        assert_eq!(read_progress(root.path()).0, None);
+        assert!(segment_index("seg_18446744073709551616.ts.tmp", ".ts.tmp").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn established_pair_retry_budget_is_once_until_explicit_reset() {
+        let mut state = RecoveryBudget::default();
+        assert!(state.retry_once(DesktopBackend::Dda, "h264_qsv"));
+        assert!(!state.retry_once(DesktopBackend::Dda, "h264_qsv"));
+        state.reject(DesktopBackend::Dda, "h264_qsv");
+        assert!(!state.available(DesktopBackend::Dda, "h264_qsv"));
+        assert!(state.available(DesktopBackend::Gdi, "h264_qsv"));
+        assert!(state.retry_once(DesktopBackend::Gdi, "h264_qsv"));
+        state.exhausted = true;
+        state = RecoveryBudget::default();
+        assert!(!state.exhausted && state.retry_once(DesktopBackend::Dda, "h264_qsv"));
+    }
+
+    #[test]
+    fn mvp_capture_limits_and_legacy_defaults() {
+        let fresh = RecorderOptions::default();
+        assert_eq!(
+            (fresh.output_width, fresh.output_height),
+            (Some(1920), Some(1080))
+        );
+        assert!(fresh.system_audio_all_outputs);
+        let legacy: RecorderOptions = toml::from_str("system_audio = true").unwrap();
+        assert_eq!((legacy.output_width, legacy.output_height), (None, None));
+        assert!(!legacy.system_audio_all_outputs);
+        for seconds in 15..=300 {
+            let segment = [2, 3, 5, 1]
+                .into_iter()
+                .find(|seg| seconds % seg == 0)
+                .unwrap();
+            assert!(
+                RecorderOptions {
+                    buffer_seconds: seconds,
+                    segment_seconds: segment,
+                    ..fresh.clone()
+                }
+                .validate()
+                .is_ok(),
+                "valid replay length rejected: {seconds}"
+            );
+        }
+        assert!(RecorderOptions {
+            buffer_seconds: 301,
+            segment_seconds: 1,
+            ..fresh.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(RecorderOptions {
+            buffer_seconds: 300,
+            video_bitrate_kbps: 100_000,
+            buffer_disk_cap_mib: 256,
+            ..fresh.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(RecorderOptions {
+            output_width: Some(1279),
+            output_height: Some(720),
+            ..fresh.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(RecorderOptions {
+            capture_window_title: Some("Neutral fixture".into()),
+            capture_window_exe: None,
+            ..fresh.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(RecorderOptions {
+            capture_window_title: Some("Neutral fixture".into()),
+            capture_window_exe: Some("..\\wrong.exe".into()),
+            ..fresh.clone()
+        }
+        .validate()
+        .is_err());
+    }
+
+    #[test]
+    fn window_target_cannot_fall_back_to_desktop() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let recorder = FfmpegRecorder {
+            opts: RecorderOptions {
+                capture_window_title: Some("Neutral fixture".into()),
+                capture_window_exe: Some("fixture.exe".into()),
+                ..RecorderOptions::default()
+            },
+            buffer_root: root.path().to_owned(),
+            clips_dir: root.path().to_owned(),
+            capture: None,
+            candidates: Vec::new(),
+            recovery: RecoveryBudget::default(),
+            wanted: false,
+            mic_meter_supported: None,
+        };
+        let id = WindowIdentity {
+            hwnd: 0x1234,
+            pid: 1,
+            width: 320,
+            height: 240,
+        };
+        assert!(recorder
+            .capture_command(DesktopBackend::Gdi, &[], "libx264", false, None)
+            .is_err());
+        assert!(recorder
+            .capture_command(DesktopBackend::Dda, &[], "libx264", false, Some(id))
+            .is_err());
+        let cmd = recorder.capture_command(DesktopBackend::Gdi, &[], "libx264", false, Some(id))?;
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+        assert!(args
+            .windows(2)
+            .any(|p| p[0] == "-i" && p[1] == "hwnd=0x1234"));
+        assert!(!args.iter().any(|a| a == "desktop"));
+        assert!(args.iter().any(|a| a.contains("scale=1920:1080")));
+        Ok(())
+    }
+
+    #[test]
+    fn five_minute_snapshot_uses_bounded_contiguous_segments() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let session = tempfile::tempdir_in(root.path())?;
+        fs::write(session.path().join(PLAYLIST), fake_segments(151))?;
+        for i in 0..151 {
+            fs::write(session.path().join(format!("seg_{i:09}.ts")), [1])?;
+        }
+        let (_frozen, chosen) = snapshot(session.path(), root.path(), 2, 300)?;
+        assert_eq!(chosen.len(), 150);
+        assert_eq!(chosen[0].filename, "seg_000000001.ts");
+        assert_eq!(chosen.iter().map(|s| s.duration).sum::<f64>(), 300.0);
+        Ok(())
+    }
+
+    #[test]
+    fn live_capture_input_options_are_ffmpeg_9_compatible() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let recorder = FfmpegRecorder {
+            opts: RecorderOptions {
+                system_audio: true,
+                width: Some(320),
+                height: Some(240),
+                ..RecorderOptions::default()
+            },
+            buffer_root: root.path().to_owned(),
+            clips_dir: root.path().to_owned(),
+            capture: None,
+            candidates: Vec::new(),
+            recovery: RecoveryBudget::default(),
+            wanted: false,
+            mic_meter_supported: None,
+        };
+        for backend in [DesktopBackend::Dda, DesktopBackend::Gdi] {
+            let cmd = recorder.capture_command(
+                backend,
+                &["Synthetic microphone".into()],
+                "libx264",
+                false,
+                None,
+            )?;
+            let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+            assert!(!args.iter().any(|a| a == "-thread_queue_size"));
+            assert!(args.windows(2).any(|p| p[0] == "-i" && p[1] == "pipe:0"));
+            assert!(args
+                .windows(2)
+                .any(|p| p[0] == "-i" && p[1] == "audio=Synthetic microphone"));
+            assert!(args
+                .windows(2)
+                .any(|p| p[0] == "-rtbufsize" && p[1] == "8M"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg/ffprobe; generated video/PCM/mic tone only, never opens a desktop or device"]
+    fn production_capture_arguments_encode_synthetic_inputs() -> Result<()> {
+        let ffmpeg_path =
+            PathBuf::from(env::var_os("RIMFALL_TEST_FFMPEG").context("set RIMFALL_TEST_FFMPEG")?);
+        let ffprobe_path =
+            PathBuf::from(env::var_os("RIMFALL_TEST_FFPROBE").context("set RIMFALL_TEST_FFPROBE")?);
+        let root = tempfile::tempdir()?;
+        let opts = RecorderOptions {
+            ffmpeg_path: ffmpeg_path.clone(),
+            ffprobe_path,
+            fps: 30,
+            width: Some(320),
+            height: Some(240),
+            buffer_seconds: 10,
+            segment_seconds: 2,
+            video_bitrate_kbps: 2000,
+            output_width: Some(640),
+            output_height: Some(360),
+            system_audio: true,
+            mic_device: Some("Synthetic microphone".into()),
+            separate_audio_tracks: true,
+            ..RecorderOptions::default()
+        };
+        let recorder =
+            FfmpegRecorder::new(opts, root.path().join("buffer"), root.path().join("clips"))?;
+        let pcm = root.path().join("neutral.pcm");
+        // 4 seconds of stereo f32le silence; mic tone and video are generated by lavfi.
+        fs::write(&pcm, vec![0u8; 48000 * 2 * 4 * 4])?;
+        for backend in [DesktopBackend::Dda, DesktopBackend::Gdi] {
+            let dir = tempfile::tempdir_in(root.path())?;
+            let original = recorder.capture_command(
+                backend,
+                &["Synthetic microphone".into()],
+                "libx264",
+                false,
+                None,
+            )?;
+            let mut args: Vec<String> = original
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            // Swap ONLY actual screen and microphone sources; leave the production PCM input,
+            // audio routing, encoder, HLS and segment settings unchanged.
+            if let Some(i) = args.iter().position(|a| a == "gdigrab") {
+                let end = args
+                    .iter()
+                    .position(|a| a == "desktop")
+                    .context("expected desktop input")?;
+                args.splice(
+                    i - 1..=end,
+                    ["-f", "lavfi", "-i", "testsrc2=s=320x240:r=30:d=4"].map(str::to_owned),
+                );
+            } else {
+                let i = args
+                    .iter()
+                    .position(|a| a == "-filter_complex")
+                    .context("expected capture graph")?
+                    + 1;
+                let (_, audio_graph) = args[i].split_once(';').context("expected audio graph")?;
+                args[i] = format!(
+                    "testsrc2=s=320x240:r=30:d=4,{}[video];{audio_graph}",
+                    recorder.output_filter()
+                );
+            }
+            let i = args
+                .iter()
+                .position(|a| a == "dshow")
+                .context("expected microphone source")?;
+            let end = args
+                .iter()
+                .position(|a| a == "audio=Synthetic microphone")
+                .context("expected mic input")?;
+            args.splice(
+                i - 1..=end,
+                [
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=4",
+                ]
+                .map(str::to_owned),
+            );
+            assert!(!args.iter().any(|a| a.contains("ddagrab")
+                || a == "gdigrab"
+                || a == "dshow"
+                || a == "desktop"));
+            let mut cmd = quiet_command(&ffmpeg_path);
+            cmd.current_dir(dir.path())
+                .args(&args)
+                .stdin(Stdio::from(File::open(&pcm)?));
+            // bounded_output() replaces stdin, so use a bounded child with a pre-opened PCM file.
+            let mut child = cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while child.try_wait()?.is_none() {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    anyhow::bail!("synthetic production capture timed out");
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            let result = child.wait_with_output()?;
+            ensure!(
+                result.status.success(),
+                "synthetic production capture failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let segments = parse_playlist(&fs::read_to_string(dir.path().join(PLAYLIST))?)?;
+            ensure!(!segments.is_empty(), "no synthetic rolling segments");
+            for seg in segments {
+                ensure!(
+                    audio_stream_count(&recorder.opts, &dir.path().join(&seg.filename))? == 3,
+                    "missing mixed/system/mic streams"
+                );
+                let mut probe = quiet_command(&recorder.opts.ffprobe_path);
+                probe
+                    .args([
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        "v:0",
+                        "-show_entries",
+                        "stream=width,height",
+                        "-of",
+                        "csv=p=0",
+                    ])
+                    .arg(dir.path().join(&seg.filename));
+                let result = bounded_output(probe, Duration::from_secs(8))?;
+                ensure!(
+                    result.status.success()
+                        && String::from_utf8_lossy(&result.stdout)
+                            .lines()
+                            .filter(|l| !l.trim().is_empty())
+                            .all(|l| l.trim().trim_end_matches(',') == "640,360")
+                        && !result.stdout.is_empty(),
+                    "incorrect letterboxed target output dimensions"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires FFmpeg; generated synthetic audio only, no playback or microphone"]
     fn microphone_meter_ffmpeg_generated_fixture() -> Result<()> {
         let ffmpeg_path =
@@ -2292,11 +3183,11 @@ mod tests {
     fn encoder_preferences_keep_explicit_choice_then_safe_fallbacks() {
         assert_eq!(
             encoder_preferences("auto"),
-            ["h264_nvenc", "h264_qsv", "libx264"]
+            ["h264_nvenc", "h264_qsv", "h264_amf", "libx264"]
         );
         assert_eq!(
             encoder_preferences("h264_qsv"),
-            ["h264_qsv", "h264_nvenc", "libx264"]
+            ["h264_qsv", "h264_nvenc", "h264_amf", "libx264"]
         );
         for request in [
             "auto",
@@ -2304,6 +3195,8 @@ mod tests {
             "h264_qsv",
             "hevc_nvenc",
             "hevc_qsv",
+            "h264_amf",
+            "hevc_amf",
             "libx264",
         ] {
             assert!(RecorderOptions {

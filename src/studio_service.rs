@@ -54,7 +54,13 @@ fn json_status(
             .as_ref()
             .map(|l| l.status.clone())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Recorder startingâ€¦".into()),
+            .unwrap_or_else(|| {
+                if live.as_ref().is_some_and(|l| l.paused) || !cfg.start_buffer_on_launch {
+                    "Replay buffer paused.".into()
+                } else {
+                    "Recorder starting…".into()
+                }
+            }),
         drive_name: cfg.drive.label(),
         drive_connected: profile_safe && !account.trim().is_empty(),
         drive_profile_safe: profile_safe,
@@ -73,7 +79,12 @@ fn json_status(
             .unwrap_or_else(|| "Desktop".into()),
         game_artwork: live.as_ref().and_then(|l| l.game_artwork.clone()),
         game_icon: live.as_ref().and_then(|l| l.game_icon.clone()),
+        detected_window: live
+            .as_ref()
+            .and_then(|l| l.detected_window.as_ref())
+            .map(|window| window.hint()),
         system_audio_level: live.as_ref().and_then(|l| l.system_audio_level),
+        loopback_status: live.as_ref().and_then(|l| l.loopback_status),
         mic_audio_level: live.as_ref().and_then(|l| l.mic_audio_level),
         audio_outputs: live
             .as_ref()
@@ -313,6 +324,65 @@ pub async fn work(
                     UiCommand::Quit => tx
                         .send(Action::Quit)
                         .map_err(|_| anyhow!("Recorder is closing.")),
+                    UiCommand::UseDetectedGameWindow { id } => {
+                        let suggested = bridge
+                            .live
+                            .lock()
+                            .ok()
+                            .and_then(|live| live.detected_window.clone());
+                        if let Ok(permit) = artwork_ops.clone().try_acquire_owned() {
+                            let b = bridge.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                let selection = suggested.and_then(|window| window.select(id));
+                                b.event(&AppEvent::DetectedWindowSelected { id, selection });
+                            });
+                        } else {
+                            bridge.event(&AppEvent::DetectedWindowSelected {
+                                id,
+                                selection: None,
+                            });
+                        }
+                        Ok(())
+                    }
+                    action @ (UiCommand::RegisterManualGame { .. }
+                    | UiCommand::RemoveManualGame) => {
+                        if let Ok(permit) = artwork_ops.clone().try_acquire_owned() {
+                            let path = paths.local.clone();
+                            let b = bridge.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                let Some(selected) = pick_local_file(
+                                    "Windows executable\0*.exe\0\0",
+                                    "Choose a game executable\0",
+                                    "Program Files",
+                                ) else {
+                                    say(&b, "Game selection cancelled. Nothing changed.");
+                                    return;
+                                };
+                                let result = match action {
+                                    UiCommand::RegisterManualGame { title } => {
+                                        crate::game_detection::register_manual_game(
+                                            &path, &selected, &title,
+                                        )
+                                        .map(|_| "Manual game added.")
+                                    }
+                                    UiCommand::RemoveManualGame => {
+                                        crate::game_detection::remove_manual_game(&path, &selected)
+                                            .map(|_| "Manual game removed.")
+                                    }
+                                    _ => unreachable!(),
+                                };
+                                match result {
+                                    Ok(message) => say(&b, message),
+                                    Err(_) => say(&b, "Game selection could not be saved. Check the game name and executable."),
+                                }
+                            });
+                            Ok(())
+                        } else {
+                            Err(anyhow!("Another selection is already open."))
+                        }
+                    }
                     action @ (UiCommand::ChooseGameArtwork { .. }
                     | UiCommand::ClearGameArtwork { .. }) => {
                         let (game_id, choose) = match action {
@@ -418,6 +488,72 @@ pub async fn work(
                         .send(Action::CreateRustyClipFolder)
                         .map_err(|_| anyhow!("Recorder is closing.")),
                     UiCommand::PlayClip(id) => local_open(&paths, &current, &id),
+                    UiCommand::PlayInApp(id) => {
+                        catalog::local_file(&paths, &current, &id).map(|path| {
+                            // Decode inside the separate dashboard process, not the recorder.
+                            bridge.event(&AppEvent::OpenNativePlayer(path));
+                        })
+                    }
+                    UiCommand::OpenClipLocation(id) => catalog::local_file(&paths, &current, &id)
+                        .and_then(|_clip| {
+                            open::that_detached(paths.clips(&current))
+                                .context("Could not open the clips folder.")
+                        }),
+                    UiCommand::ExportClip(id) => {
+                        let p = paths.clone();
+                        let c = current.clone();
+                        let b = bridge.clone();
+                        match media.clone().try_acquire_owned() {
+                            Ok(permit) => {
+                                tokio::task::spawn_blocking(move || {
+                                    let _g = permit;
+                                    match crate::clip_edit::export(&p, &c, &id) {
+                                        Ok(folder) => {
+                                            say(&b, "Clip exported to the Exports folder.");
+                                            let _ = open::that_detached(folder);
+                                        }
+                                        Err(_) => say(&b, "Export failed. Check free disk space and the clips folder."),
+                                    }
+                                });
+                                Ok(())
+                            }
+                            Err(_) => Err(anyhow!(
+                                "Another media operation is in progress. Try again shortly."
+                            )),
+                        }
+                    }
+                    UiCommand::TrimClip {
+                        id,
+                        start_ms,
+                        end_ms,
+                    } => {
+                        let p = paths.clone();
+                        let c = current.clone();
+                        let b = bridge.clone();
+                        match media.clone().try_acquire_owned() {
+                            Ok(permit) => {
+                                say(
+                                    &bridge,
+                                    "Preparing trimmed copy. Original clip is unchanged.",
+                                );
+                                tokio::spawn(async move {
+                                    let _g = permit;
+                                    match crate::clip_edit::trim(p, c, id, start_ms, end_ms).await {
+                                        Ok(()) => say(&b, "Trimmed copy added to the library."),
+                                        Err(_) => say(
+                                            &b,
+                                            "Trim failed. The original recording is unchanged.",
+                                        ),
+                                    }
+                                });
+                                Ok(())
+                            }
+                            Err(_) => Err(anyhow!(
+                                "Another media operation is in progress. Try again shortly."
+                            )),
+                        }
+                    }
+
                     UiCommand::OpenClipDrive(id) => cloud_open(&paths, &id),
                     UiCommand::CopyClipLink(id) => local_copy(&bridge, &paths, &id),
                     UiCommand::RenameClip { id, title } => {
@@ -487,6 +623,27 @@ pub async fn work(
                             });
                         }
                         Ok(())
+                    }
+                    UiCommand::PickClipsDirectory => {
+                        let b = bridge.clone();
+                        match artwork_ops.clone().try_acquire_owned() {
+                            Ok(permit) => {
+                                tokio::task::spawn_blocking(move || {
+                                    let _permit = permit;
+                                    if let Some(folder) = pick_clips_directory() {
+                                        if let Some(path) = folder.to_str() {
+                                            b.event(&AppEvent::ClipsDirectorySelected(
+                                                path.to_owned(),
+                                            ));
+                                        } else {
+                                            say(&b, "This folder name cannot be represented in settings.");
+                                        }
+                                    }
+                                });
+                                Ok(())
+                            }
+                            Err(_) => Err(anyhow!("Another selection is already open.")),
+                        }
                     }
                     UiCommand::SaveSettings(next) => tx
                         .send(Action::ApplyStudio(next))
@@ -661,4 +818,49 @@ fn pick_local_file(filter: &str, title: &str, initial_dir: &str) -> Option<std::
     }
     let end = path.iter().position(|v| *v == 0)?;
     Some(std::path::PathBuf::from(OsString::from_wide(&path[..end])))
+}
+
+/// Local-only native folder picker on the blocking worker, with no recording-thread wait.
+fn pick_clips_directory() -> Option<std::path::PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr};
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
+        BROWSEINFOW,
+    };
+    // COM and the PIDL are released on the same thread that created them.
+    unsafe {
+        let hr = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        if hr < 0 {
+            return None;
+        }
+        let title: Vec<u16> = "Choose local clip folder"
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let mut display = [0u16; 260];
+        let mut info: BROWSEINFOW = std::mem::zeroed();
+        info.pszDisplayName = display.as_mut_ptr();
+        info.lpszTitle = title.as_ptr();
+        info.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+        let item = SHBrowseForFolderW(&info);
+        let mut path = [0u16; 260];
+        let result = if item.is_null() {
+            None
+        } else {
+            let success = SHGetPathFromIDListW(item, path.as_mut_ptr()) != 0;
+            CoTaskMemFree(item.cast());
+            if success {
+                path.iter()
+                    .position(|v| *v == 0)
+                    .map(|last| std::path::PathBuf::from(OsString::from_wide(&path[..last])))
+            } else {
+                None
+            }
+        };
+        CoUninitialize();
+        result
+    }
 }

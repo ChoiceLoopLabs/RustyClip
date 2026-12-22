@@ -6,6 +6,7 @@ use eframe::egui::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Route {
+    Home,
     Library,
     Games,
     Uploads,
@@ -45,7 +46,7 @@ pub fn show(
                 outer.y_range().expand(14.),
                 Stroke::new(1.0f32, theme::surface(BORDER)),
             );
-            let short = ui.available_height() < 470.;
+            let short = ui.available_height() < 570.;
             now_playing(ui, snapshot, artwork, game_icon, compact, short, tx);
             ui.add_space(5.);
             if !compact {
@@ -56,7 +57,8 @@ pub fn show(
                 ui.add_space(if short { 4. } else { 12. });
             }
             for (dest, icon, name) in [
-                (Route::Library, Icon::Library, "Library"),
+                (Route::Home, Icon::Home, "Home"),
+                (Route::Library, Icon::Library, "Clip Library"),
                 (Route::Games, Icon::Gamepad, "Games"),
                 (Route::Uploads, Icon::Uploads, "Uploads"),
                 (Route::Drive, Icon::Folder, "Drive Folders"),
@@ -658,6 +660,27 @@ fn audio_capture(ui: &mut egui::Ui, snap: &crate::ui_model::Snapshot, compact: b
                         .color(theme::tone(MUTED)),
                 );
             }
+            if let Some((count, limited)) = snap.loopback_status {
+                ui.label(
+                    RichText::new(format!(
+                        "{count} output(s){}",
+                        if limited { " (limit reached)" } else { "" }
+                    ))
+                    .small()
+                    .color(theme::tone(MUTED)),
+                );
+            }
+            ui.label(
+                RichText::new(if snap.settings.mute_mic || snap.settings.mic.is_none() {
+                    "Microphone off"
+                } else if snap.mic_audio_level.is_some() {
+                    "Microphone active"
+                } else {
+                    "Microphone selected"
+                })
+                .small()
+                .color(theme::tone(MUTED)),
+            );
             if ui.add(theme::secondary("Audio settings")).clicked() {
                 clicked = true;
             }
@@ -674,7 +697,7 @@ fn nav(
     short: bool,
 ) -> egui::Response {
     let (r, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), if short { 35. } else { 43. }),
+        vec2(ui.available_width(), if short { 31. } else { 43. }),
         Sense::click(),
     );
     response.widget_info(|| {

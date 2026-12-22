@@ -53,7 +53,8 @@ struct Model {
     hotkey: String,
     paused: bool,
     recording: bool,
-    seconds: u8,
+    seconds: u32,
+    target_seconds: u32,
 }
 impl Default for Model {
     fn default() -> Self {
@@ -65,6 +66,7 @@ impl Default for Model {
             paused: false,
             recording: false,
             seconds: 0,
+            target_seconds: 30,
         }
     }
 }
@@ -184,11 +186,13 @@ impl Dashboard {
             SetForegroundWindow(self.hwnd);
             let btns = self.state.borrow().buttons;
             let model = self.state.borrow().model.clone();
-            SetFocus(if model.recording && model.seconds >= 30 && !model.paused {
-                btns[0]
-            } else {
-                btns[1]
-            });
+            SetFocus(
+                if model.recording && model.seconds >= model.target_seconds && !model.paused {
+                    btns[0]
+                } else {
+                    btns[1]
+                },
+            );
         }
     }
 
@@ -268,13 +272,15 @@ impl Dashboard {
             }
         });
     }
-    pub fn buffer(&self, seconds: u8, recording: bool) {
+    pub fn buffer(&self, seconds: u32, target_seconds: u32, recording: bool) {
         self.modify(|m| {
-            let s = seconds.min(30);
-            if m.seconds == s && m.recording == recording {
+            let target_seconds = target_seconds.max(1);
+            let s = seconds.min(target_seconds);
+            if m.seconds == s && m.target_seconds == target_seconds && m.recording == recording {
                 false
             } else {
                 m.seconds = s;
+                m.target_seconds = target_seconds;
                 m.recording = recording;
                 true
             }
@@ -296,7 +302,7 @@ impl Dashboard {
             let s = self.state.borrow();
             (
                 s.buttons,
-                s.model.recording && s.model.seconds >= 30 && !s.model.paused,
+                s.model.recording && s.model.seconds >= s.model.target_seconds && !s.model.paused,
                 s.model.paused,
             )
         };
@@ -792,8 +798,9 @@ unsafe fn paint(dc: HDC, g: Layout, m: &Model) {
     );
     let counter = format!("{:02}", m.seconds);
     t(&counter, xx(22), 146, xx(131), 78, 72, 600, TEXT, DT_LEFT);
+    let retained = format!("/ {} s retained", m.target_seconds);
     t(
-        "/ 30 s retained",
+        &retained,
         xx(111),
         182,
         rr(238),
@@ -805,7 +812,7 @@ unsafe fn paint(dc: HDC, g: Layout, m: &Model) {
     );
     let (bstate, bcol) = if m.paused {
         ("PAUSED", rgb(230, 189, 125))
-    } else if m.recording && m.seconds >= 30 {
+    } else if m.recording && m.seconds >= m.target_seconds {
         ("READY", AQUA)
     } else if m.recording {
         ("FILLING", AQUA)
@@ -819,7 +826,7 @@ unsafe fn paint(dc: HDC, g: Layout, m: &Model) {
     let cells = (rightbar - leftbar) / 30;
     for i in 0..30 {
         let x = leftbar + (i * (rightbar - leftbar)) / 30;
-        let ready = i < m.seconds as i32;
+        let ready = i < ((m.seconds * 30) / m.target_seconds.max(1)) as i32;
         let pair = if ready && m.paused {
             (rgb(173, 146, 101), rgb(116, 94, 58))
         } else if ready {

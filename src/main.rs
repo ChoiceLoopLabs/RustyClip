@@ -4,6 +4,7 @@ mod audio_capture;
 mod audio_devices;
 mod buffer;
 mod catalog;
+mod clip_edit;
 mod clipboard;
 mod config;
 mod dashboard;
@@ -12,6 +13,7 @@ mod drive_folders;
 mod game_artwork;
 mod game_detection;
 mod native_backdrop;
+mod native_player;
 mod queue;
 mod studio_service;
 mod tray_hotkey;
@@ -199,6 +201,14 @@ fn record_worker(
     let mut meter = None;
     loop {
         let running = rec.as_mut().is_some_and(ClipRecorder::is_running);
+        if !running && wanted && rec.as_ref().is_some_and(FfmpegRecorder::recovery_exhausted) {
+            wanted = false;
+            if let Some(recorder) = rec.as_mut() {
+                let _ = recorder.pause();
+            }
+            let _ = up.send(Update::Paused(true));
+            status(&up, "Recorder paused after repeated interruptions. Lower resolution or frame rate, then Resume.");
+        }
         if !running && wanted && Instant::now() >= wait {
             wait = Instant::now() + Duration::from_secs(8);
             if rec.is_none() {
@@ -244,15 +254,17 @@ fn record_worker(
         // An actual native peak reading; None means no loopback endpoint/recorder.
         if let Ok(mut live) = studio.live.lock() {
             live.system_audio_level = rec.as_ref().and_then(FfmpegRecorder::system_audio_level);
+            live.loopback_status = rec.as_ref().and_then(FfmpegRecorder::loopback_status);
             live.mic_audio_level = rec.as_ref().and_then(FfmpegRecorder::mic_audio_level);
         }
         if meter != Some(buffer) {
             let _ = up.send(Update::Buffer {
                 seconds: buffer.0,
+                target_seconds: settings.recorder.buffer_seconds,
                 recording: buffer.1,
             });
-            if u32::from(buffer.0) == settings.recorder.buffer_seconds
-                && meter.map(|(sec, _)| u32::from(sec)) != Some(settings.recorder.buffer_seconds)
+            if buffer.0 == settings.recorder.buffer_seconds
+                && meter.map(|(sec, _)| sec) != Some(settings.recorder.buffer_seconds)
             {
                 status(
                     &up,
@@ -260,6 +272,17 @@ fn record_worker(
                         "Ready to save the last {} seconds.",
                         settings.recorder.buffer_seconds
                     ),
+                );
+            } else if buffer.0 < settings.recorder.buffer_seconds
+                && meter.is_some_and(|(sec, _)| sec >= settings.recorder.buffer_seconds)
+            {
+                status(
+                    &up,
+                    if buffer.1 {
+                        "Replay buffer refilling after interruption."
+                    } else {
+                        "Replay buffer is not ready."
+                    },
                 );
             }
             meter = Some(buffer);
@@ -453,17 +476,18 @@ async fn game_watch(paths: Paths, studio: Arc<ui_ipc::Bridge>, mut stop: watch::
         let detected = tokio::task::spawn_blocking(move || {
             let game = detector.poll();
             let icon = detector.icon_for_current(&icon_cache);
-            (detector, game, icon)
+            let suggestion = detector.suggested_window();
+            (detector, game, icon, suggestion)
         })
         .await;
-        let (game, icon) = match detected {
-            Ok((next, game, icon)) => {
+        let (game, icon, suggestion) = match detected {
+            Ok((next, game, icon, suggestion)) => {
                 detector = next;
-                (game, icon)
+                (game, icon, suggestion)
             }
             Err(_) => {
                 detector = game_detection::Detector::default();
-                (game_detection::GameInfo::default(), None)
+                (game_detection::GameInfo::default(), None, None)
             }
         };
         let revision = game_artwork::override_revision();
@@ -472,6 +496,7 @@ async fn game_watch(paths: Paths, studio: Arc<ui_ipc::Bridge>, mut stop: watch::
         if let Ok(mut live) = studio.live.lock() {
             live.remember_game(Instant::now(), &game);
             live.game_icon = icon;
+            live.detected_window = suggestion;
         }
         if previous.as_ref() != Some(&game) || overrides_changed {
             if let Some(task) = artwork_task.take() {
@@ -631,18 +656,34 @@ async fn supervise(
                     if studio.live.lock().is_ok_and(|l| l.auth_busy) {
                         current.drive.auto_upload = false;
                     }
-                    let game = studio
-                        .live
-                        .lock()
-                        .map(|l| l.replay_game(Instant::now(), current.recorder.buffer_seconds))
-                        .unwrap_or_default();
+                    let game = if current.recorder.capture_window_title.is_some() {
+                        game_detection::GameInfo {
+                            id: "window-capture".into(),
+                            title: "Window capture".into(),
+                            art_key: String::new(),
+                        }
+                    } else {
+                        studio
+                            .live
+                            .lock()
+                            .map(|l| l.replay_game(Instant::now(), current.recorder.buffer_seconds))
+                            .unwrap_or_default()
+                    };
                     record
                         .try_send(Record::Clip(Box::new(current), pending, game))
                         .map_err(|_| anyhow!("Recorder is busy. Try again shortly."))
                 }),
-            Action::TogglePause => record
-                .try_send(Record::Toggle)
-                .map_err(|_| anyhow!("Recorder is busy. Try again shortly.")),
+            Action::TogglePause => {
+                if studio.live.lock().is_ok_and(|l| l.auth_busy && l.paused) {
+                    Err(anyhow!(
+                        "Finish Google Drive setup before resuming the recording buffer."
+                    ))
+                } else {
+                    record
+                        .try_send(Record::Toggle)
+                        .map_err(|_| anyhow!("Recorder is busy. Try again shortly."))
+                }
+            }
             Action::OpenConfig => Command::new("notepad.exe")
                 .arg(&paths.config)
                 .spawn()
@@ -697,7 +738,9 @@ async fn supervise(
                     action,
                     Action::DisconnectGoogle | Action::CreateRustyClipFolder
                 );
-                if switching && clip_pending.load(Ordering::Acquire) {
+                if !matches!(action, Action::DisconnectGoogle) && !studio.live.lock().is_ok_and(|l| l.paused && !l.recording) {
+                    Err(anyhow!("Pause the replay buffer before opening Google Drive setup to keep account information out of recordings."))
+                } else if switching && clip_pending.load(Ordering::Acquire) {
                     Err(anyhow!("Wait until your clip finishes saving before changing accounts."))
                 } else if drive_ui.as_ref().is_some_and(|j| !j.is_finished()) ||
                     !studio.begin_auth(cancellable, "Connecting securely to Google Drive. Complete any prompts in your default browser.") {

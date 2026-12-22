@@ -335,7 +335,7 @@ impl CloudControls {
             .iter()
             .filter(|row| row.status == crate::ui_model::ClipStatus::Failed)
             .count();
-        ui.label(RichText::new(format!("{pending} pending Â· {failed} need attention")).small());
+        ui.label(RichText::new(format!("{pending} pending · {failed} need attention")).small());
     }
 }
 
@@ -599,7 +599,7 @@ impl DrivePicker {
                     TextEdit::singleline(&mut self.link_input)
                         .desired_width(box_width)
                         .char_limit(2048)
-                        .hint_text("https://drive.google.com/drive/folders/â€¦"),
+                        .hint_text("https://drive.google.com/drive/folders/…"),
                 );
                 let can_submit = self.connected && !self.link_input.trim().is_empty();
                 let enter =
@@ -628,7 +628,7 @@ impl DrivePicker {
                 let crumb = &self.trail[index];
                 if position > 0 {
                     if position == 1 && index > 1 {
-                        ui.label(RichText::new("â€¦").weak());
+                        ui.label(RichText::new("…").weak());
                     }
                     ui.label(RichText::new("/").weak());
                 }
@@ -667,7 +667,7 @@ impl DrivePicker {
                 TextEdit::singleline(&mut self.query_input)
                     .desired_width(200.0)
                     .char_limit(150)
-                    .hint_text("Subfolder name starts withâ€¦"),
+                    .hint_text("Subfolder name starts with…"),
             );
             let enter = input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             if ui.add_enabled(!busy, egui::Button::new("Search")).clicked() || (enter && !busy) {
@@ -772,7 +772,7 @@ impl DrivePicker {
         if busy {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Loading foldersâ€¦");
+                ui.label("Loading folders…");
             });
         }
         if self.rows.is_empty() && !busy && self.error.is_none() {

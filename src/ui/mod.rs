@@ -64,6 +64,8 @@ pub fn run(root: PathBuf, token: String) -> Result<()> {
 struct Shell {
     tx: Sender<UiCommand>,
     rx: Receiver<AppEvent>,
+    playback_tx: Sender<String>,
+    playback_rx: Receiver<String>,
     online: bool,
     has_state: bool,
     native_glass: bool,
@@ -87,9 +89,12 @@ struct Shell {
 
 impl Shell {
     fn new(tx: Sender<UiCommand>, rx: Receiver<AppEvent>) -> Self {
+        let (playback_tx, playback_rx) = std::sync::mpsc::channel();
         Self {
             tx,
             rx,
+            playback_tx,
+            playback_rx,
             online: true,
             has_state: false,
             native_glass: false,
@@ -100,7 +105,7 @@ impl Shell {
             close_sent: false,
             close_at: None,
             snapshot: Snapshot::default(),
-            route: Route::Library,
+            route: Route::Home,
             selected: None,
             library: LibraryView::default(),
             game_art_cache: library::TextureCache::default(),
@@ -112,6 +117,9 @@ impl Shell {
         }
     }
     fn receive(&mut self, ctx: &egui::Context) {
+        for message in self.playback_rx.try_iter() {
+            self.toasts.push(message);
+        }
         for _ in 0..96 {
             match self.rx.try_recv() {
                 Ok(AppEvent::State(s)) => {
@@ -119,6 +127,24 @@ impl Shell {
                     self.has_state = true;
                 }
                 Ok(AppEvent::Toast(text)) => self.toasts.push(text),
+                Ok(AppEvent::OpenNativePlayer(path)) => {
+                    let notice = self.playback_tx.clone();
+                    let repaint = ctx.clone();
+                    if let Err(error) = crate::native_player::launch(path, move |result| {
+                        if result.is_err() {
+                            let _ =
+                                notice.send("Native playback failed. Use Play in Windows.".into());
+                            repaint.request_repaint();
+                        }
+                    }) {
+                        let message = if error.to_string().contains("already open") {
+                            "The RustyClip player is already open."
+                        } else {
+                            "Could not open the native player."
+                        };
+                        self.toasts.push(message.into());
+                    }
+                }
                 Ok(AppEvent::Activate) => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -320,6 +346,11 @@ impl eframe::App for Shell {
             self.close_at = None;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        if ctx.input(|i| i.viewport().minimized == Some(true)) && !self.close_sent {
+            // Keep the IPC wakeup available without scheduling thumbnail work or animations.
+            ctx.request_repaint_after(Duration::from_secs(1));
+            return;
+        }
         let compact = ctx.content_rect().width() < 810.;
         self.header(ctx, compact);
         self.game_art_cache.drain(ctx);
@@ -366,13 +397,24 @@ impl eframe::App for Shell {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(
-                            RichText::new("Connecting to the local recorderâ€¦")
+                            RichText::new("Connecting to the local recorder…")
                                 .color(theme::tone(MUTED)),
                         );
                     });
                     return;
                 }
                 match self.route {
+                    Route::Home => {
+                        let (selected, browse) =
+                            self.library.show_home(ui, &self.snapshot, &self.tx);
+                        if browse || selected.is_some() {
+                            self.selected = selected;
+                            self.viewer = ClipViewer::default();
+                            self.library.set_game_filter(String::new());
+                            self.route = Route::Library;
+                            ctx.request_repaint();
+                        }
+                    }
                     Route::Library => {
                         if let Some(id) = self.selected.clone() {
                             if let Some(clip) = self.snapshot.clips.iter().find(|r| r.id == id) {
@@ -399,7 +441,7 @@ impl eframe::App for Shell {
                         }
                     }
                     Route::Games => {
-                        if let Some(game) = self.library.show_games(ui, &self.snapshot) {
+                        if let Some(game) = self.library.show_games(ui, &self.snapshot, &self.tx) {
                             self.library.set_game_filter(game);
                             self.selected = None;
                             self.route = Route::Library;

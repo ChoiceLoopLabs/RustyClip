@@ -14,4 +14,4 @@ The executable is target/release/rimfall-clip.exe. Use the --doctor mode with a 
 
 Keep changes focused. Respect security checks and least privilege; do not disable certificate validation, anti-cheat protection, OS security, or hardware safeguards. Never add private account data or recordings to Git commits. Use Git status --ignored to check ignored paths before committing.
 
-See OAUTH.md for publisher OAuth configuration and public-release gates. The initial GitHub repository does not enable an Actions workflow; use the local build and testing commands above.
+See OAUTH.md for publisher OAuth configuration and public-release gates. The workflow is manually triggered and uploads a test artifact without publishing releases, tags, Pages or packages.

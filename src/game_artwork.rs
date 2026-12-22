@@ -7,6 +7,7 @@ use std::{
     collections::HashMap,
     fs::File,
     io::{Cursor, Read},
+    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -20,6 +21,7 @@ const MAX_DIMENSION: u32 = 2048;
 const RETRY_DELAY: Duration = Duration::from_secs(300);
 const MAX_FAILURES: usize = 128;
 const STEAM_HOST: &str = "shared.steamstatic.com";
+const REPARSE_POINT: u32 = 0x400;
 
 /// Never infer a Steam app ID from a title, process path, or user URL.
 fn steam_app_id(game_id: &str) -> Option<u32> {
@@ -71,20 +73,36 @@ fn override_key(game_id: &str) -> anyhow::Result<String> {
     local_key(game_id).ok_or_else(|| anyhow::anyhow!("Invalid detected game."))
 }
 
-fn override_dir(cache_root: &Path, game_id: &str) -> anyhow::Result<PathBuf> {
-    let key = override_key(game_id)?;
-    // Resolve every directory before descending so an unexpected junction/symlink cannot
-    // redirect the selected artwork outside the app's local profile.
+fn confined_directory(
+    cache_root: &Path,
+    components: &[&str],
+    create: bool,
+) -> anyhow::Result<PathBuf> {
     let root = cache_root.canonicalize()?;
     let mut dir = root.clone();
-    for component in ["game_artwork", "overrides", key.as_str()] {
+    let mut result = cache_root.to_owned();
+    for component in components {
+        result.push(component);
         dir.push(component);
         match dir.symlink_metadata() {
             Ok(meta) => anyhow::ensure!(
-                meta.is_dir() && !meta.file_type().is_symlink(),
+                meta.is_dir() && meta.file_attributes() & REPARSE_POINT == 0,
                 "Artwork directory is not a regular directory."
             ),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(&dir)?,
+            Err(err) if create && err.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => (),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => (),
+                    Err(err) => return Err(err.into()),
+                }
+                // Validate after creation too: another task may have created
+                // the directory or a reparse point in the meantime.
+                let meta = dir.symlink_metadata()?;
+                anyhow::ensure!(
+                    meta.is_dir() && meta.file_attributes() & REPARSE_POINT == 0,
+                    "Artwork directory is not a regular directory."
+                );
+            }
             Err(err) => return Err(err.into()),
         }
         dir = dir.canonicalize()?;
@@ -93,7 +111,17 @@ fn override_dir(cache_root: &Path, game_id: &str) -> anyhow::Result<PathBuf> {
             "Artwork directory is outside the RustyClip profile."
         );
     }
-    Ok(dir)
+    Ok(result)
+}
+
+fn override_dir(cache_root: &Path, game_id: &str) -> anyhow::Result<PathBuf> {
+    let key = override_key(game_id)?;
+    Ok(confined_directory(
+        cache_root,
+        &["game_artwork", "overrides", key.as_str()],
+        true,
+    )?
+    .canonicalize()?)
 }
 
 /// A pointer identifies a single active immutable file. Existing textures are never edited in
@@ -105,10 +133,11 @@ enum ManagedOverride {
 }
 
 fn managed_override(root: &Path, key: &str) -> Option<ManagedOverride> {
-    let dir = root.join("game_artwork").join("overrides").join(key);
+    let dir = confined_directory(root, &["game_artwork", "overrides", key], false).ok()?;
     let marker = dir.join("active.txt");
     let meta = marker.symlink_metadata().ok()?;
-    if !meta.file_type().is_file() || meta.len() > 80 {
+    if !meta.file_type().is_file() || meta.file_attributes() & REPARSE_POINT != 0 || meta.len() > 80
+    {
         return None;
     }
     let mut bytes = Vec::new();
@@ -148,7 +177,10 @@ pub(crate) fn choose_manual_artwork(
     override_key(game_id)?;
     let metadata = source.symlink_metadata()?;
     anyhow::ensure!(
-        metadata.file_type().is_file() && metadata.len() > 0 && metadata.len() <= MAX_BYTES as u64,
+        metadata.file_type().is_file()
+            && metadata.file_attributes() & REPARSE_POINT == 0
+            && metadata.len() > 0
+            && metadata.len() <= MAX_BYTES as u64,
         "Choose a regular PNG or JPEG artwork file under 2 MiB."
     );
     let mut bytes = Vec::new();
@@ -215,7 +247,11 @@ fn validated_file(path: &Path) -> bool {
     let Ok(meta) = path.symlink_metadata() else {
         return false;
     };
-    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_BYTES as u64 {
+    if !meta.file_type().is_file()
+        || meta.file_attributes() & REPARSE_POINT != 0
+        || meta.len() == 0
+        || meta.len() > MAX_BYTES as u64
+    {
         return false;
     }
     let Ok(file) = File::open(path) else {
@@ -257,7 +293,9 @@ pub fn cached_artwork(cache_root: &Path, game_id: &str) -> Option<PathBuf> {
         if folder == "cache" && steam_app_id(game_id).is_none() {
             continue;
         }
-        let base = cache_root.join("game_artwork").join(folder);
+        let Ok(base) = confined_directory(cache_root, &["game_artwork", folder], false) else {
+            continue;
+        };
         for ext in ["jpg", "png", "jpeg"] {
             let path = base.join(format!("{key}.{ext}"));
             if validated_file(&path) {
@@ -360,10 +398,15 @@ pub async fn resolve_artwork(cache_root: &Path, game_id: &str) -> Option<PathBuf
                 ImageFormat::Png => "png",
                 _ => return None,
             };
-            let path = root
-                .join("game_artwork")
-                .join("cache")
+            let path = confined_directory(&root, &["game_artwork", "cache"], true)
+                .ok()?
                 .join(format!("steam-{appid}.{ext}"));
+            // Never replace an already-present reparse point.
+            if path.symlink_metadata().is_ok_and(|meta| {
+                !meta.file_type().is_file() || meta.file_attributes() & REPARSE_POINT != 0
+            }) {
+                return None;
+            }
             // Keep the entire write and validation off of the async/core/UI thread.
             crate::config::atomic_write(&path, &bytes).ok()?;
             Some(path)
@@ -400,6 +443,22 @@ mod tests {
         let mut bytes = Cursor::new(Vec::new());
         sample.write_to(&mut bytes, format).unwrap();
         bytes.into_inner()
+    }
+
+    #[test]
+    fn confined_cache_checks_directory_types_and_creation() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(confined_directory(root.path(), &["game_artwork", "cache"], false).is_err());
+        let cache = confined_directory(root.path(), &["game_artwork", "cache"], true).unwrap();
+        assert!(cache.is_dir());
+        assert_eq!(
+            confined_directory(root.path(), &["game_artwork", "cache"], false).unwrap(),
+            cache
+        );
+        fs::write(cache.join("not-dir"), b"x").unwrap();
+        assert!(
+            confined_directory(root.path(), &["game_artwork", "cache", "not-dir"], true).is_err()
+        );
     }
 
     #[test]

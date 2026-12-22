@@ -23,7 +23,7 @@ for folder in ("App", "Tools", "Data", "Source"):
     (package / folder).mkdir(parents=True, exist_ok=True)
 shutil.copy2(exe, package / "App" / "RustyClip.exe")
 shutil.copy2(root / "assets" / "rimfall_clip.ico", package / "App" / "RustyClip.ico")
-for name in ("README.md", "DESIGN.md", "PRODUCT.md", "Cargo.toml", "Cargo.lock", "config.example.toml", "build.rs", "package_verified_release.py", "package_public_release.py", "LICENSE", "THIRD_PARTY.md", "SECURITY.md", "CONTRIBUTING.md", "OAUTH.md", ".gitignore"):
+for name in ("README.md", "DESIGN.md", "PRODUCT.md", "Cargo.toml", "Cargo.lock", "config.example.toml", "build.rs", "package_verified_release.py", "package_public_release.py", "LICENSE", "THIRD_PARTY.md", "SECURITY.md", "CONTRIBUTING.md", "OAUTH.md", "PRIVACY.md", "CHANGELOG.md", ".gitignore"):
     shutil.copy2(root / name, package / "Source" / name)
 for name in ("src", "assets", "docs", ".github"):
     shutil.copytree(root / name, package / "Source" / name)

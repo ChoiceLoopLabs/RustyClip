@@ -242,8 +242,24 @@ impl Paths {
     }
     fn parse_config(&self, bytes: &[u8]) -> Result<Config> {
         let bytes = std::str::from_utf8(bytes).context("config.toml must contain UTF-8")?;
-        let mut cfg: Config = toml::from_str(bytes.trim_start_matches('\u{feff}'))
-            .map_err(|e| anyhow!("invalid config.toml at {:?}", e.span()))?;
+        let text = bytes.trim_start_matches('\u{feff}');
+        let mut cfg: Config =
+            toml::from_str(text).map_err(|e| anyhow!("invalid config.toml at {:?}", e.span()))?;
+        // Do not resize or change audio routing on older profiles that predate
+        // the new output resolution and all-output defaults. Fresh templates
+        // explicitly specify both choices.
+        let raw: toml::Value =
+            toml::from_str(text).map_err(|e| anyhow!("invalid config.toml at {:?}", e.span()))?;
+        let recorder = raw.get("recorder").and_then(toml::Value::as_table);
+        if !recorder
+            .is_some_and(|r| r.contains_key("output_width") || r.contains_key("output_height"))
+        {
+            cfg.recorder.output_width = None;
+            cfg.recorder.output_height = None;
+        }
+        if !recorder.is_some_and(|r| r.contains_key("system_audio_all_outputs")) {
+            cfg.recorder.system_audio_all_outputs = false;
+        }
         cfg.drive.anyone_with_link = false;
         cfg.validate(self)?;
         crate::dependency_setup::resolve_options(&mut cfg.recorder)?;
@@ -261,6 +277,11 @@ impl Paths {
             .parse::<toml_edit::DocumentMut>()?;
         use toml_edit::{value, Item, Table};
         d["hotkey"] = value(next.hotkey.clone());
+        if let Some(ref path) = next.clips_dir {
+            d["clips_dir"] = value(path.to_string_lossy().to_string());
+        } else {
+            d.remove("clips_dir");
+        }
         d["start_with_windows"] = value(next.start_with_windows);
         d["close_to_tray"] = value(next.close_to_tray);
         d["appearance_mode"] = value(next.appearance_mode.clone());
@@ -282,6 +303,9 @@ impl Paths {
         r["fps"] = value(i64::from(next.recorder.fps));
         r["segment_seconds"] = value(i64::from(next.recorder.segment_seconds));
         r["encoder"] = value(next.recorder.encoder.clone());
+        r["capture_backend"] = value(next.recorder.capture_backend.clone());
+        r["output_index"] = value(i64::from(next.recorder.output_index));
+        r["buffer_disk_cap_mib"] = value(i64::try_from(next.recorder.buffer_disk_cap_mib)?);
         r["video_bitrate_kbps"] = value(i64::from(next.recorder.video_bitrate_kbps));
         r["system_audio"] = value(next.recorder.system_audio);
         r["system_audio_all_outputs"] = value(next.recorder.system_audio_all_outputs);
@@ -295,6 +319,26 @@ impl Paths {
                 t.remove(k);
             }
         }
+        maybe(
+            r,
+            "output_width",
+            next.recorder.output_width.map(|v| value(i64::from(v))),
+        );
+        maybe(
+            r,
+            "output_height",
+            next.recorder.output_height.map(|v| value(i64::from(v))),
+        );
+        maybe(
+            r,
+            "capture_window_title",
+            next.recorder.capture_window_title.clone().map(value),
+        );
+        maybe(
+            r,
+            "capture_window_exe",
+            next.recorder.capture_window_exe.clone().map(value),
+        );
         maybe(r, "width", next.recorder.width.map(|v| value(i64::from(v))));
         maybe(
             r,
@@ -407,7 +451,18 @@ impl Config {
     pub fn ui_settings(&self) -> crate::ui_model::SettingsData {
         crate::ui_model::SettingsData {
             hotkey: self.hotkey.clone(),
+            clips_dir: self
+                .clips_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
             buffer_seconds: self.recorder.buffer_seconds,
+            capture_backend: self.recorder.capture_backend.clone(),
+            output_index: self.recorder.output_index,
+            output_width: self.recorder.output_width,
+            output_height: self.recorder.output_height,
+            capture_window_title: self.recorder.capture_window_title.clone(),
+            capture_window_exe: self.recorder.capture_window_exe.clone(),
+            buffer_disk_cap_mib: self.recorder.buffer_disk_cap_mib,
             width: self.recorder.width,
             height: self.recorder.height,
             fps: self.recorder.fps,
@@ -442,13 +497,53 @@ impl Config {
     pub fn with_ui(&self, x: crate::ui_model::SettingsData, paths: &Paths) -> Result<Self> {
         let mut next = self.clone();
         next.hotkey = x.hotkey.trim().to_owned();
-        if self.recorder.buffer_seconds != x.buffer_seconds
-            && x.buffer_seconds % next.recorder.segment_seconds != 0
+        if x.clips_dir
+            != self
+                .clips_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
         {
-            // The UI's even-length choices use 2s segments when a manually chosen 3s/5s setting is incompatible.
-            next.recorder.segment_seconds = 2;
+            next.clips_dir = x
+                .clips_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            if let Some(path) = &next.clips_dir {
+                // UI-selected destinations must be ordinary local Windows drive paths.
+                // Keep legacy manually configured destinations intact unless edited.
+                use std::path::{Component, Prefix};
+                let mut components = path.components();
+                anyhow::ensure!(
+                    matches!(components.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+                        && path.is_absolute()
+                        && !path.components().any(|c| matches!(c, Component::ParentDir)),
+                    "choose an absolute local clip directory without parent traversal"
+                );
+            }
+        }
+        if self.recorder.buffer_seconds != x.buffer_seconds
+            && !x
+                .buffer_seconds
+                .is_multiple_of(next.recorder.segment_seconds)
+        {
+            next.recorder.segment_seconds = [2, 3, 5, 1]
+                .into_iter()
+                .find(|s| x.buffer_seconds.is_multiple_of(*s))
+                .unwrap_or(1);
         }
         next.recorder.buffer_seconds = x.buffer_seconds;
+        next.recorder.capture_backend = x.capture_backend;
+        next.recorder.output_index = x.output_index;
+        if x.capture_window_title.is_some() || x.width.is_none() || x.height.is_none() {
+            next.recorder.offset_x = 0;
+            next.recorder.offset_y = 0;
+        }
+        next.recorder.output_width = x.output_width;
+        next.recorder.output_height = x.output_height;
+        next.recorder.capture_window_title = x.capture_window_title;
+        next.recorder.capture_window_exe = x.capture_window_exe;
+        next.recorder.buffer_disk_cap_mib = x.buffer_disk_cap_mib;
         next.recorder.width = x.width;
         next.recorder.height = x.height;
         next.recorder.fps = x.fps;
@@ -514,10 +609,10 @@ impl Config {
         {
             bail!("clips_dir must not be in the buffer, OAuth or queue directories")
         }
-        if !matches!(self.recorder.segment_seconds, 2 | 3 | 5)
+        if !matches!(self.recorder.segment_seconds, 1 | 2 | 3 | 5)
             || !(15..=120).contains(&self.recorder.fps)
         {
-            bail!("segment_seconds must be 2, 3 or 5; fps must be between 15 and 120")
+            bail!("segment_seconds must be 1, 2, 3 or 5; fps must be between 15 and 120")
         }
         if !self.drive.folder_id.trim().is_empty() {
             self.drive.destination()?;

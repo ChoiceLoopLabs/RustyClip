@@ -67,8 +67,16 @@ pub struct UploadRow {
 pub struct SettingsData {
     pub hotkey: String,
     pub buffer_seconds: u32,
+    pub clips_dir: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    pub output_width: Option<u32>,
+    pub output_height: Option<u32>,
+    pub capture_window_title: Option<String>,
+    pub capture_window_exe: Option<String>,
+    pub output_index: u32,
+    pub capture_backend: String,
+    pub buffer_disk_cap_mib: u64,
     pub fps: u32,
     pub encoder: String,
     pub bitrate_kbps: u32,
@@ -102,14 +110,22 @@ impl Default for SettingsData {
         Self {
             hotkey: "Alt+F10".into(),
             buffer_seconds: 30,
+            clips_dir: None,
             width: None,
             height: None,
+            output_width: Some(1920),
+            output_height: Some(1080),
+            capture_window_title: None,
+            capture_window_exe: None,
+            output_index: 0,
+            capture_backend: "auto".into(),
+            buffer_disk_cap_mib: 2048,
             fps: 60,
             encoder: "auto".into(),
             bitrate_kbps: 14000,
             desktop_audio: None,
             system_audio: true,
-            system_audio_all_outputs: false,
+            system_audio_all_outputs: true,
             system_audio_device: None,
             system_audio_volume: 1.0,
             mic_volume: 1.0,
@@ -135,6 +151,14 @@ impl Default for SettingsData {
     }
 }
 
+/// Public-safe hint only. The raw title, executable path and HWND remain in
+/// memory in the tray process until the user chooses the suggestion.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DetectedWindowHint {
+    pub id: u64,
+    pub game_title: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     pub hotkey: String,
@@ -147,7 +171,11 @@ pub struct Snapshot {
     #[serde(default)]
     pub game_icon: Option<PathBuf>,
     #[serde(default)]
+    pub detected_window: Option<DetectedWindowHint>,
+    #[serde(default)]
     pub system_audio_level: Option<f32>,
+    #[serde(default)]
+    pub loopback_status: Option<(u32, bool)>,
     #[serde(default)]
     pub mic_audio_level: Option<f32>,
     #[serde(default)]
@@ -190,14 +218,16 @@ impl Default for Snapshot {
             game_title: "Desktop".into(),
             game_artwork: None,
             game_icon: None,
+            detected_window: None,
             system_audio_level: None,
+            loopback_status: None,
             mic_audio_level: None,
             audio_outputs: Vec::new(),
             buffered_seconds: 0,
             buffer_seconds: 30,
             recording: false,
             paused: true,
-            status: "Connecting to the local recorderâ€¦".into(),
+            status: "Connecting to the local recorder…".into(),
             drive_name: "Not selected".into(),
             drive_connected: false,
             drive_profile_safe: false,
@@ -244,6 +274,13 @@ pub enum UiCommand {
     CancelDriveSignIn,
     OpenDriveSetup,
     ImportOAuth,
+    RegisterManualGame {
+        title: String,
+    },
+    RemoveManualGame,
+    UseDetectedGameWindow {
+        id: u64,
+    },
     ChooseGameArtwork {
         game_id: String,
     },
@@ -254,6 +291,14 @@ pub enum UiCommand {
     Quit,
     OpenConfig,
     PlayClip(String),
+    PlayInApp(String),
+    OpenClipLocation(String),
+    ExportClip(String),
+    TrimClip {
+        id: String,
+        start_ms: u64,
+        end_ms: u64,
+    },
     OpenClipDrive(String),
     CopyClipLink(String),
     DeleteClip(String),
@@ -276,6 +321,7 @@ pub enum UiCommand {
         name: String,
     },
     SetFolder(String),
+    PickClipsDirectory,
     SaveSettings(SettingsData),
     ScanDevices,
 }
@@ -286,5 +332,31 @@ pub enum AppEvent {
     Folders(FolderPage),
     Devices(Vec<String>),
     SettingsSaved(bool, String),
+    ClipsDirectorySelected(String),
+    DetectedWindowSelected {
+        id: u64,
+        selection: Option<(String, String)>,
+    },
+    OpenNativePlayer(PathBuf),
     Activate,
+}
+
+#[cfg(test)]
+mod detected_window_hint_tests {
+    use super::*;
+    #[test]
+    fn hint_serializes_only_safe_game_name_and_request_identity() {
+        let snapshot = Snapshot {
+            detected_window: Some(DetectedWindowHint {
+                id: 42,
+                game_title: "Synthetic Game".into(),
+            }),
+            ..Snapshot::default()
+        };
+        let value = serde_json::to_value(snapshot).unwrap();
+        let hint = value["detected_window"].as_object().unwrap();
+        assert_eq!(hint.len(), 2);
+        assert_eq!(hint["id"], 42);
+        assert_eq!(hint["game_title"], "Synthetic Game");
+    }
 }

@@ -26,6 +26,14 @@ separate_audio_tracks = true # when system audio and mic both active
 # system_audio_device = 'endpoint ID'; explicit output always wins; disable all_outputs to follow default with no ID
 capture_backend = "auto" # try GPU desktop duplication, then eligible GDI fallback
 output_index = 0 # DXGI display index
+# Explicit game-window capture requires both exact local title and .exe basename:
+# capture_window_title = "Example Game"
+# capture_window_exe = "ExampleGame.exe"
+# Target encoded size (separate from capture crop); omit both for native resolution.
+output_width = 1920
+output_height = 1080
+buffer_disk_cap_mib = 2048 # cap for rolling buffer only, never deletes saved clips
+buffer_seconds = 30 # 15–300 supported; legacy 10–14-second settings retained
 fps = 60
 segment_seconds = 2
 video_bitrate_kbps = 14000

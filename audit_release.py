@@ -16,8 +16,8 @@ import stat
 import struct
 import zipfile
 
-ROOT_DOCS = frozenset({"README.md", "LICENSE", "THIRD_PARTY.md", "SECURITY.md", "CONTRIBUTING.md", "OAUTH.md"})
-DOCS = frozenset({"docs/index.html", "docs/privacy.html", "docs/style.css", "docs/game-detection.md", "docs/feature-limitations.md", "docs/drive-privacy.md", "docs/release-packaging.md", "docs/media-setup.md"})
+ROOT_DOCS = frozenset({"README.md", "LICENSE", "THIRD_PARTY.md", "SECURITY.md", "CONTRIBUTING.md", "OAUTH.md", "PRIVACY.md", "CHANGELOG.md"})
+DOCS = frozenset({"docs/index.html", "docs/privacy.html", "docs/style.css", "docs/game-detection.md", "docs/feature-limitations.md", "docs/drive-privacy.md", "docs/release-packaging.md", "docs/media-setup.md", "docs/game-detection-mvp.md", "docs/troubleshooting.md", "docs/detected-game-target.md"})
 PUBLIC_FILES = ROOT_DOCS | DOCS | {"RustyClip.exe", "RustyClip.ico", "START HERE.txt", "SHA256.txt", "Third-party notices/inventory.tsv", "Third-party notices/PROVENANCE.json"}
 SOURCE_ROOT = ROOT_DOCS | {"Cargo.toml", "Cargo.lock", "build.rs", "config.example.toml", "DESIGN.md", "PRODUCT.md", ".gitignore", "package_public_release.py", "package_verified_release.py", "audit_release.py", "test_release_audit.py", "test_release_packaging.py", "SHA256.txt"}
 SOURCE_ASSETS = frozenset({"assets/build_icon.py", "assets/google_signin_light_pill_4x.png", "assets/icon-preview.png", "assets/rimfall_clip.ico", "assets/rimfall_clip.png", "assets/rimfall_clip.rc", "assets/rimfall_clip.res", "assets/tray.rgba"})

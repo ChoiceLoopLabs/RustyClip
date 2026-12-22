@@ -88,7 +88,7 @@ fn endpoint_id(device: &IMMDevice) -> Result<String> {
     let owned = ComString(unsafe { device.GetId()? });
     let text = owned.text()?;
     anyhow::ensure!(
-        !text.is_empty() && text.len() <= 4096 && !text.contains('\0'),
+        !text.is_empty() && text.len() <= 2048 && !text.contains(['\0', '\r', '\n']),
         "invalid endpoint identifier"
     );
     Ok(text)
@@ -143,6 +143,14 @@ pub fn enumerate_render_devices() -> Result<Vec<RenderDevice>> {
 }
 
 fn label_devices(devices: &mut Vec<RenderDevice>) {
+    // A buggy provider can report an endpoint twice. Preserve one stable row
+    // per opaque ID, consistent with the playback mixer, before label numbering.
+    devices.sort_by(|a, b| {
+        a.id.cmp(&b.id)
+            .then_with(|| b.is_default.cmp(&a.is_default))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    devices.dedup_by(|a, b| a.id == b.id);
     // Stable ordering, even with multiple identical hardware adapters. Identity
     // remains the opaque endpoint ID; only duplicate visible labels are numbered.
     devices.sort_by(|a, b| {
@@ -171,6 +179,25 @@ fn label_devices(devices: &mut Vec<RenderDevice>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_endpoint_id_is_listed_only_once() {
+        let mut devices = vec![
+            RenderDevice {
+                id: "same-id".into(),
+                name: "Fixture speakers".into(),
+                is_default: false,
+            },
+            RenderDevice {
+                id: "same-id".into(),
+                name: "Fixture speakers".into(),
+                is_default: true,
+            },
+        ];
+        label_devices(&mut devices);
+        assert_eq!(devices.len(), 1);
+        assert!(devices[0].is_default);
+        assert_eq!(devices[0].name, "Fixture speakers");
+    }
     #[test]
     fn labels_do_not_leak_ids_and_disambiguate_duplicates() {
         let mut devices = vec![
