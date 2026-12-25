@@ -30,17 +30,18 @@ use windows::Win32::{
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{
-        GetMonitorInfoW, GetStockObject, MonitorFromWindow, BLACK_BRUSH, MONITORINFO,
-        MONITOR_DEFAULTTONEAREST,
+        GetMonitorInfoW, GetStockObject, MonitorFromWindow, SetBkMode, SetTextColor, BLACK_BRUSH,
+        MONITORINFO, MONITOR_DEFAULTTONEAREST, TRANSPARENT,
     },
     System::LibraryLoader::{
         GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
     },
     UI::{
         Controls::{
-            InitCommonControlsEx, ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, TBM_SETPOS,
-            TBM_SETRANGEMAX,
+            InitCommonControlsEx, DRAWITEMSTRUCT, ICC_BAR_CLASSES, INITCOMMONCONTROLSEX,
+            TBM_SETPOS, TBM_SETRANGEMAX,
         },
+        HiDpi::GetDpiForWindow,
         WindowsAndMessaging::*,
     },
 };
@@ -221,6 +222,7 @@ fn run(path: PathBuf) -> Result<()> {
         if hwnd.is_null() {
             bail!("Could not create the native playback window.");
         }
+        crate::dashboard::style_player_window(hwnd);
         let init = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_BAR_CLASSES,
@@ -231,7 +233,13 @@ fn run(path: PathBuf) -> Result<()> {
                 0,
                 wide(class).as_ptr(),
                 wide(label).as_ptr(),
-                WS_CHILD | WS_VISIBLE,
+                WS_CHILD
+                    | WS_VISIBLE
+                    | if class == "BUTTON" {
+                        BS_OWNERDRAW as u32 | WS_TABSTOP
+                    } else {
+                        0
+                    },
                 0,
                 0,
                 20,
@@ -485,6 +493,37 @@ unsafe fn toggle_full(hwnd: HWND) {
 }
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        WM_DRAWITEM if l != 0 => {
+            let item = &*(l as *const DRAWITEMSTRUCT);
+            let label = match item.CtlID as usize {
+                PLAY => "Pause / Play",
+                DOWN => "Volume -",
+                UP => "Volume +",
+                FULL => "Fullscreen",
+                OUTSIDE => "Windows player",
+                _ => return DefWindowProcW(hwnd, msg, w, l),
+            };
+            crate::dashboard::draw_player_control(
+                item,
+                label,
+                GetDpiForWindow(hwnd).max(96) as i32,
+            );
+            1
+        }
+        WM_CTLCOLORSTATIC => {
+            let status = STATE.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.status == l as HWND)
+            });
+            if status {
+                SetBkMode(w as _, TRANSPARENT as i32);
+                SetTextColor(w as _, 0x00F4F4F4);
+                GetStockObject(BLACK_BRUSH) as LRESULT
+            } else {
+                DefWindowProcW(hwnd, msg, w, l)
+            }
+        }
         WM_GETMINMAXINFO if l != 0 => {
             // Fixed playback controls need at least 524 client pixels. Preserve
             // access to every control even when dragging the window smaller.

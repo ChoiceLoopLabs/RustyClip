@@ -150,11 +150,11 @@ impl Default for SettingsData {
             start_with_windows: false,
             close_to_tray: true,
             appearance_mode: "liquid".into(),
-            accent_color: "amber".into(),
+            accent_color: "clear".into(),
             animations_enabled: true,
             performance_mode: false,
             follow_windows_appearance: false,
-            glass_tint: 60,
+            glass_tint: 20,
             reduce_motion: false,
         }
     }

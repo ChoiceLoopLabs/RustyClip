@@ -168,7 +168,7 @@ impl Dashboard {
             dim_attr(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, 2);
             dim_attr(hwnd, DWMWA_SYSTEMBACKDROP_TYPE as u32, 3);
             // Match title-bar color to the top of our double-buffered client.
-            dim_attr(hwnd, 35, rgb(12, 14, 18)); // DWMWA_CAPTION_COLOR
+            dim_attr(hwnd, 35, rgb(46, 50, 50)); // DWMWA_CAPTION_COLOR
             dim_attr(hwnd, 36, rgb(231, 235, 243)); // DWMWA_TEXT_COLOR
             arrange(hwnd, buttons);
             dashboard.update_buttons();
@@ -554,10 +554,10 @@ unsafe fn arrange(hwnd: HWND, btns: [HWND; 8]) {
 }
 
 const TEXT: u32 = rgb(240, 244, 251);
-const MUTED: u32 = rgb(163, 174, 190);
-const DIM: u32 = rgb(126, 138, 154);
-const AQUA: u32 = rgb(143, 222, 228);
-const COVER: u32 = rgb(15, 18, 24);
+const MUTED: u32 = rgb(223, 223, 223);
+const DIM: u32 = rgb(190, 190, 190);
+const AQUA: u32 = rgb(172, 172, 172);
+const COVER: u32 = rgb(56, 56, 56);
 
 unsafe fn solid(dc: HDC, r: RECT, color: COLORREF) {
     let b = CreateSolidBrush(color);
@@ -718,15 +718,15 @@ unsafe fn paint(dc: HDC, g: Layout, m: &Model) {
     grad(
         dc,
         rc(0, 0, g.width, g.height),
-        rgb(12, 14, 18),
-        rgb(8, 10, 14),
+        rgb(46, 50, 50),
+        rgb(34, 38, 38),
         false,
     );
     grad(
         dc,
         rc(left, p(94), right, p(95)),
-        rgb(57, 66, 79),
-        rgb(25, 29, 37),
+        rgb(189, 189, 189),
+        rgb(85, 85, 85),
         true,
     );
     let brand = LoadIconW(GetModuleHandleW(null()), app_icon_id());
@@ -743,12 +743,12 @@ unsafe fn paint(dc: HDC, g: Layout, m: &Model) {
             DI_NORMAL,
         );
     } else {
-        dot(dc, xx(22), p(51), p(10), rgb(140, 184, 198));
-        dot(dc, xx(22), p(51), p(8), rgb(31, 43, 54));
+        dot(dc, xx(22), p(51), p(10), rgb(207, 207, 207));
+        dot(dc, xx(22), p(51), p(8), rgb(61, 61, 61));
         dot(dc, xx(22), p(51), p(3), AQUA);
     }
     t(
-        "RIMFALL  /  CAPTURE",
+        "RUSTYCLIP  /  CAPTURE",
         xx(59),
         25,
         rr(195),
@@ -773,16 +773,16 @@ unsafe fn paint(dc: HDC, g: Layout, m: &Model) {
     glass(
         dc,
         rc(left, p(111), right, p(295)),
-        p(26),
-        (rgb(102, 113, 130), rgb(37, 44, 55)),
-        (rgb(37, 44, 56), rgb(15, 19, 27)),
+        p(40),
+        (rgb(237, 237, 237), rgb(146, 146, 146)),
+        (rgb(97, 97, 97), rgb(57, 57, 57)),
     );
     // Quiet edge reflection: small silver-to-graphite highlight, not a neon border.
     grad(
         dc,
         rc(xx(21), p(114), xx(181), p(115)),
-        rgb(112, 127, 146),
-        rgb(48, 58, 71),
+        rgb(251, 251, 251),
+        rgb(136, 136, 136),
         true,
     );
     t(
@@ -830,9 +830,9 @@ unsafe fn paint(dc: HDC, g: Layout, m: &Model) {
         let pair = if ready && m.paused {
             (rgb(173, 146, 101), rgb(116, 94, 58))
         } else if ready {
-            (rgb(137, 214, 220), rgb(72, 136, 149))
+            (rgb(172, 172, 172), rgb(109, 109, 109))
         } else {
-            (rgb(51, 60, 74), rgb(34, 40, 52))
+            (rgb(113, 113, 113), rgb(78, 78, 78))
         };
         grad(
             dc,
@@ -846,9 +846,9 @@ unsafe fn paint(dc: HDC, g: Layout, m: &Model) {
     glass(
         dc,
         rc(left, p(308), right, p(391)),
-        p(20),
-        (rgb(65, 75, 90), rgb(34, 41, 52)),
-        (rgb(26, 32, 42), COVER),
+        p(38),
+        (rgb(226, 226, 226), rgb(133, 133, 133)),
+        (rgb(88, 88, 88), COVER),
     );
     t(
         "CAPTURE STATUS",
@@ -866,9 +866,9 @@ unsafe fn paint(dc: HDC, g: Layout, m: &Model) {
     glass(
         dc,
         rc(left, p(405), right, p(502)),
-        p(20),
-        (rgb(65, 75, 90), rgb(34, 41, 52)),
-        (rgb(26, 32, 42), COVER),
+        p(38),
+        (rgb(226, 226, 226), rgb(133, 133, 133)),
+        (rgb(88, 88, 88), COVER),
     );
     t(
         "GOOGLE DRIVE",
@@ -943,33 +943,36 @@ unsafe fn draw_button(i: &DRAWITEMSTRUCT, m: &Model, d: i32) {
     let (edge, face, color) = if primary && !disabled {
         if active {
             (
-                (rgb(126, 196, 210), rgb(88, 148, 167)),
-                (rgb(118, 186, 202), rgb(95, 158, 179)),
+                (rgb(175, 175, 175), rgb(123, 123, 123)),
+                (rgb(159, 159, 159), rgb(113, 113, 113)),
                 COVER,
             )
         } else {
             (
-                (rgb(225, 252, 255), rgb(100, 174, 192)),
-                (rgb(183, 236, 239), rgb(115, 189, 204)),
-                rgb(10, 25, 32),
+                (rgb(241, 241, 241), rgb(142, 142, 142)),
+                (rgb(200, 200, 200), rgb(158, 158, 158)),
+                rgb(23, 23, 23),
             )
         }
     } else if primary {
         (
-            (rgb(100, 114, 127), rgb(52, 63, 76)),
-            (rgb(55, 68, 82), rgb(39, 51, 64)),
-            rgb(172, 187, 203),
+            (rgb(186, 186, 186), rgb(115, 115, 115)),
+            (rgb(105, 105, 105), rgb(73, 73, 73)),
+            rgb(225, 225, 225),
         )
     } else {
         (
-            (if focus { AQUA } else { rgb(83, 97, 116) }, rgb(43, 54, 70)),
+            (
+                if focus { AQUA } else { rgb(225, 225, 225) },
+                rgb(159, 159, 159),
+            ),
             (
                 if active {
-                    rgb(49, 61, 79)
+                    rgb(107, 107, 107)
                 } else {
-                    rgb(38, 47, 63)
+                    rgb(95, 95, 95)
                 },
-                rgb(24, 33, 45),
+                rgb(62, 62, 62),
             ),
             TEXT,
         )
@@ -979,17 +982,17 @@ unsafe fn draw_button(i: &DRAWITEMSTRUCT, m: &Model, d: i32) {
         i.hDC,
         r,
         if primary || i.CtlID == 102 {
-            rgb(22, 28, 38)
+            rgb(65, 65, 65)
         } else if i.CtlID >= 107 {
-            rgb(12, 14, 18)
+            rgb(46, 50, 50)
         } else {
-            rgb(19, 24, 33)
+            rgb(61, 61, 61)
         },
     );
     glass(
         i.hDC,
         rc(r.left, r.top, r.right - 1, r.bottom - 1),
-        mul_dpi(if primary { 19 } else { 14 }, d),
+        (r.bottom - r.top).max(4) - 2,
         edge,
         face,
     );
@@ -1005,7 +1008,7 @@ unsafe fn draw_button(i: &DRAWITEMSTRUCT, m: &Model, d: i32) {
     );
     if focus && !disabled {
         let r = rc(r.left + 4, r.top + 4, r.right - 5, r.bottom - 5);
-        let pen = CreatePen(PS_SOLID, 1, if primary { rgb(42, 94, 109) } else { AQUA });
+        let pen = CreatePen(PS_SOLID, 1, if primary { rgb(64, 64, 64) } else { AQUA });
         if !pen.is_null() {
             let prev = SelectObject(i.hDC, pen);
             let brush = SelectObject(i.hDC, GetStockObject(NULL_BRUSH));
@@ -1022,5 +1025,50 @@ unsafe fn draw_button(i: &DRAWITEMSTRUCT, m: &Model, d: i32) {
             SelectObject(i.hDC, prev);
             DeleteObject(pen);
         }
+    }
+}
+
+/// Silver, rounded native playback chrome. Video itself remains untouched.
+pub(crate) unsafe fn style_player_window(hwnd: HWND) {
+    dim_attr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, 1);
+    dim_attr(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, 2);
+    dim_attr(hwnd, 35, rgb(46, 50, 50));
+    dim_attr(hwnd, 36, rgb(244, 244, 244));
+}
+pub(crate) unsafe fn draw_player_control(i: &DRAWITEMSTRUCT, label: &str, dpi: i32) {
+    let r = i.rcItem;
+    if r.right - r.left < 4 || r.bottom - r.top < 4 {
+        return;
+    }
+    let focus = i.itemState & ODS_FOCUS != 0;
+    let pressed = i.itemState & ODS_SELECTED != 0;
+    let primary = i.CtlID == 1;
+    let edge = (
+        rgb(246, 246, 246),
+        if focus { AQUA } else { rgb(151, 151, 151) },
+    );
+    let fill = if primary {
+        if pressed {
+            (rgb(146, 146, 146), rgb(104, 104, 104))
+        } else {
+            (rgb(200, 200, 200), rgb(153, 153, 153))
+        }
+    } else if pressed {
+        (rgb(134, 134, 134), rgb(87, 87, 87))
+    } else {
+        (rgb(107, 107, 107), rgb(62, 62, 62))
+    };
+    solid(i.hDC, r, rgb(0, 0, 0));
+    glass(
+        i.hDC,
+        rc(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1),
+        (r.bottom - r.top - 3).max(3),
+        edge,
+        fill,
+    );
+    let color = if primary { rgb(23, 23, 23) } else { TEXT };
+    txt(i.hDC, label, r, dpi, 12, 600, color, DT_CENTER);
+    if focus {
+        DrawFocusRect(i.hDC, &rc(r.left + 5, r.top + 5, r.right - 5, r.bottom - 5));
     }
 }

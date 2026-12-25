@@ -1,6 +1,7 @@
 //! Queue dashboard. The background app owns all queue mutations and byte counters.
+use super::theme;
 use crate::ui_model::{ClipStatus, Snapshot, UiCommand, UploadRow};
-use eframe::egui::{self, Align, Color32, Frame, Layout, Margin, RichText, ScrollArea, Ui};
+use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, ScrollArea, Ui};
 use std::sync::mpsc::Sender;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -178,11 +179,9 @@ impl UploadsView {
     }
 }
 
-fn surface(ui: &Ui) -> Frame {
-    Frame::new()
-        .fill(ui.visuals().faint_bg_color)
-        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-        .corner_radius(14)
+fn surface(_ui: &Ui) -> theme::GlassFrame {
+    theme::card()
+        .corner_radius(22)
         .inner_margin(Margin::same(12))
 }
 
@@ -209,9 +208,9 @@ fn status_label(ui: &Ui, status: &ClipStatus) -> (&'static str, Color32) {
         ClipStatus::Uploaded => (
             "Uploaded",
             if light {
-                Color32::from_rgb(23, 111, 66)
+                Color32::from_gray(55)
             } else {
-                Color32::from_rgb(108, 212, 151)
+                Color32::from_gray(225)
             },
         ),
         ClipStatus::Failed => ("Failed", ui.visuals().error_fg_color),

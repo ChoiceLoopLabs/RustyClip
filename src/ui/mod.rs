@@ -24,8 +24,7 @@ use library::LibraryView;
 use settings::SettingsView;
 use sidebar::Route;
 use theme::{
-    Icon, AMBER, AMBER_HOVER, BG, BORDER, CARD, HOVER, LIVE, MUTED, PRIMARY_INK, READY, SIDEBAR,
-    TEXT,
+    Icon, AMBER, AMBER_HOVER, BG, CARD, HOVER, LIVE, MUTED, PRIMARY_INK, READY, SIDEBAR, TEXT,
 };
 use toasts::Toasts;
 use uploads::UploadsView;
@@ -199,36 +198,60 @@ impl Shell {
 
     fn header(&mut self, ctx: &egui::Context, compact: bool) {
         egui::TopBottomPanel::top("rimfall-toolbar")
-            .exact_height(68.)
+            .exact_height(75.)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::surface(SIDEBAR))
-                    .inner_margin(egui::Margin::symmetric(19, 10)),
+                    .fill(theme::surface(BG))
+                    .inner_margin(egui::Margin::symmetric(21, 12)),
             )
             .show(ctx, |ui| {
-                ui.set_min_height(45.);
+                ui.set_min_height(49.);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let full = ui.max_rect();
-                    ui.painter().hline(
-                        full.x_range().expand(20.),
-                        full.bottom() + 9.,
-                        Stroke::new(1.0f32, theme::surface(BORDER)),
-                    );
+                    // A distinct floating, silver capsule rather than a square toolbar.
+                    // Paint before layout; all controls retain their original semantics.
+                    let shell = full.expand2(vec2(9., 3.));
+                    let pointer_over =
+                        ui.input(|i| i.pointer.hover_pos().is_some_and(|p| shell.contains(p)));
+                    let hover = if theme::appearance().reduced_motion {
+                        0.
+                    } else {
+                        ui.ctx().animate_bool_with_time(
+                            ui.make_persistent_id("glass-toolbar"),
+                            pointer_over,
+                            0.22,
+                        )
+                    };
+                    theme::liquid_pill(ui.painter(), shell, theme::surface(SIDEBAR), hover, false);
                     let (mark, _) = ui.allocate_exact_size(vec2(34., 34.), Sense::hover());
                     ui.painter()
-                        .rect_filled(mark, CornerRadius::same(9), theme::tone(AMBER));
+                        .circle_filled(mark.center(), 16.8, theme::primary_fill(0.5));
+                    ui.painter().circle_stroke(
+                        mark.center(),
+                        15.8,
+                        Stroke::new(0.9_f32, Color32::from_white_alpha(160)),
+                    );
                     theme::icon(
                         ui.painter(),
                         Icon::Mark,
                         mark.shrink(5.),
-                        theme::tone(PRIMARY_INK),
+                        theme::primary_ink(),
                     );
-                    ui.label(
-                        RichText::new("RustyClip")
-                            .size(if compact { 18. } else { 21. })
-                            .strong()
-                            .color(theme::tone(TEXT)),
-                    );
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("RustyClip")
+                                .size(if compact { 18. } else { 21. })
+                                .strong()
+                                .color(theme::tone(TEXT)),
+                        );
+                        if !compact {
+                            ui.label(
+                                RichText::new("INSTANT REPLAY")
+                                    .size(9.)
+                                    .color(theme::tone(MUTED)),
+                            );
+                        }
+                    });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.menu_button("Actions", |ui| {
@@ -382,7 +405,7 @@ impl eframe::App for Shell {
             .frame(
                 egui::Frame::new()
                     .fill(theme::surface(BG))
-                    .inner_margin(egui::Margin::symmetric(if compact { 16 } else { 24 }, 20)),
+                    .inner_margin(egui::Margin::symmetric(if compact { 14 } else { 22 }, 18)),
             )
             .show(ctx, |ui| {
                 if !self.online {
@@ -517,13 +540,7 @@ fn state_chip(ui: &mut egui::Ui, snap: &Snapshot, online: bool, has_state: bool)
     let (r, res) = ui.allocate_exact_size(vec2(width, 28.), Sense::hover());
     res.on_hover_text(&snap.status);
     let p = ui.painter();
-    p.rect_filled(r, CornerRadius::same(14), theme::surface(BG));
-    p.rect_stroke(
-        r,
-        CornerRadius::same(14),
-        Stroke::new(1.0f32, theme::surface(BORDER)),
-        StrokeKind::Inside,
-    );
+    theme::liquid_pill(p, r, theme::surface(SIDEBAR), 0., false);
     p.circle_filled(pos2(r.left() + 13., r.center().y), 3., color);
     p.text(
         pos2(r.left() + 23., r.center().y),
@@ -535,7 +552,15 @@ fn state_chip(ui: &mut egui::Ui, snap: &Snapshot, online: bool, has_state: bool)
 }
 
 fn clip_button(ui: &mut egui::Ui, ready: bool, shortcut: &str) -> egui::Response {
-    let size = vec2(if shortcut.is_empty() { 106. } else { 185. }, 36.);
+    let size = vec2(
+        (if shortcut.is_empty() {
+            108.0_f32
+        } else {
+            185.0_f32
+        })
+        .min(ui.available_width().max(108.0)),
+        39.,
+    );
     let (r, res) = ui.allocate_exact_size(
         size,
         if ready {
@@ -546,34 +571,23 @@ fn clip_button(ui: &mut egui::Ui, ready: bool, shortcut: &str) -> egui::Response
     );
     res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ready, "Clip Now"));
     let p = ui.painter();
+    let hover = theme::animated(ui, &res);
     let fill = if !ready {
         theme::surface(CARD)
     } else {
-        theme::blend(
-            theme::tone(AMBER),
-            theme::tone(AMBER_HOVER),
-            theme::animated(ui, &res),
-        )
+        theme::primary_fill(hover)
     };
     let ink = if ready {
-        theme::tone(PRIMARY_INK)
+        theme::primary_ink()
     } else {
         theme::tone(MUTED)
     };
-    p.rect_filled(r, CornerRadius::same(13), fill);
-    if !ready {
-        p.rect_stroke(
-            r,
-            CornerRadius::same(8),
-            Stroke::new(1.0f32, theme::surface(BORDER)),
-            StrokeKind::Inside,
-        );
-    }
+    theme::liquid_pill(p, r, fill, hover, res.has_focus());
     if res.has_focus() {
         p.rect_stroke(
-            r.shrink(2.),
-            CornerRadius::same(6),
-            Stroke::new(1.0f32, theme::tone(PRIMARY_INK)),
+            r.shrink(4.),
+            CornerRadius::same(18),
+            Stroke::new(1.2_f32, ink),
             StrokeKind::Inside,
         );
     }
@@ -590,14 +604,14 @@ fn clip_button(ui: &mut egui::Ui, ready: bool, shortcut: &str) -> egui::Response
         FontId::proportional(14.),
         ink,
     );
-    if !shortcut.is_empty() {
+    if !shortcut.is_empty() && r.width() >= 167. {
         let keybox = Rect::from_min_max(
             pos2(r.right() - 71., r.top() + 7.),
             pos2(r.right() - 7., r.bottom() - 7.),
         );
         p.rect_filled(
             keybox,
-            CornerRadius::same(5),
+            CornerRadius::same(16),
             if ready {
                 Color32::from_black_alpha(20)
             } else {

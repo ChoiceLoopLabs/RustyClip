@@ -38,11 +38,11 @@ impl Default for Config {
             start_with_windows: false,
             close_to_tray: true,
             appearance_mode: "liquid".into(),
-            accent_color: "amber".into(),
+            accent_color: "clear".into(),
             animations_enabled: true,
             performance_mode: false,
             follow_windows_appearance: false,
-            glass_tint: 60,
+            glass_tint: 20,
             reduce_motion: false,
             mute_desktop: false,
             mute_mic: false,
@@ -634,7 +634,7 @@ impl Config {
             "liquid" | "frosted" | "dark" | "light"
         ) || !matches!(
             self.accent_color.as_str(),
-            "amber" | "blue" | "mint" | "violet"
+            "clear" | "amber" | "blue" | "mint" | "violet"
         ) {
             bail!("Invalid appearance mode or accent color")
         }
@@ -645,8 +645,8 @@ impl Config {
         {
             bail!("Audio volumes must be between 0 and 200 percent");
         }
-        if !(45..=90).contains(&self.glass_tint) {
-            bail!("glass_tint must be between 45 and 90")
+        if !(10..=90).contains(&self.glass_tint) {
+            bail!("glass_tint must be between 10 and 90")
         }
         use std::str::FromStr;
         global_hotkey::hotkey::HotKey::from_str(&self.hotkey)
@@ -946,6 +946,31 @@ mod recovery_tests {
         assert_eq!(before.to_string(), after.to_string());
         assert!(paths.save_hotkey("invalid request").is_err());
         assert_eq!(fs::read_to_string(&paths.config)?, result);
+        Ok(())
+    }
+
+    #[test]
+    fn clear_accent_and_low_tint_round_trip() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().into(),
+        };
+        let cfg = paths.load_or_create()?;
+        assert_eq!(cfg.accent_color, "clear");
+        let mut ui = cfg.ui_settings();
+        ui.accent_color = "clear".into();
+        ui.glass_tint = 20;
+        let next = cfg.with_ui(ui, &paths)?;
+        paths.save_ui_settings(&next)?;
+        let saved = paths.load()?;
+        saved.validate(&paths)?;
+        assert_eq!(saved.ui_settings().accent_color, "clear");
+        assert_eq!(saved.ui_settings().glass_tint, 20);
+        assert_eq!(saved.appearance_mode, cfg.appearance_mode);
+        let mut bad = saved.ui_settings();
+        bad.glass_tint = 9;
+        assert!(saved.with_ui(bad, &paths).is_err());
         Ok(())
     }
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.6 - Clear glass local-first beta (pre-release)
+
+- Unified native clear-silver glass styling across the dashboard, clip library and detail views, settings, game groups, uploads, Drive navigation, and notifications. Clear/silver is the default accent for new profiles; previously selected accents remain available.
+- Windows Desktop Acrylic provides compositor-managed blur when supported; controls use lightweight translucent surfaces, rounded highlights, restrained elastic hover, and a readable solid fallback. Adjustable glass tint now supports 10–90%, with a 20% fresh-profile default. The native player uses coordinating neutral controls without changing media pixels.
+- Preserves recording, audio, hotkeys, upload and storage behavior. The previous optional clip-save chime and local-first beta limitations remain.
+- 174 regular Rust tests and all six Python release-audit tests passed, with 17 opt-in Rust tests excluded. Added regression coverage for bounded pill geometry, clear accent and tint round-trip, and neutral translucent control fills. Local visual QA used only synthetic media and an isolated dashboard profile: all seven settings tabs, library, clip detail and silent native playback verified. Physical capture, real accounts, broad hardware and prolonged runtime were not re-tested for this presentation-only update.
+
 ## 0.11.5 - Verified local-first beta (pre-release)
 
 - Play an optional short sound after successful replay saves; configurable in Settings > System. Includes all 0.11.1–0.11.4 improvements below.

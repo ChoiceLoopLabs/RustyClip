@@ -1,19 +1,20 @@
 //! Shared visual tokens for the capture dashboard and its routed views.
 use eframe::egui::{self, Color32 as C, FontId, RichText, Stroke, TextStyle, Vec2};
 
-pub const BG: C = C::from_rgb(0x10, 0x13, 0x1B);
-pub const SIDEBAR: C = C::from_rgb(0x1A, 0x20, 0x2C);
-pub const CARD: C = C::from_rgb(0x27, 0x30, 0x40);
-pub const HOVER: C = C::from_rgb(0x39, 0x45, 0x58);
+pub const BG: C = C::from_gray(48);
+pub const SIDEBAR: C = C::from_gray(73);
+pub const CARD: C = C::from_gray(87);
+pub const HOVER: C = C::from_gray(112);
 pub const AMBER: C = C::from_rgb(0xFE, 0xC9, 0x69);
 pub const AMBER_HOVER: C = C::from_rgb(0xFF, 0xDF, 0xA2);
 pub const LIVE: C = C::from_rgb(0xFF, 0x4D, 0x4F);
-pub const READY: C = C::from_rgb(0x3B, 0xA5, 0x5D);
+pub const READY: C = C::from_rgb(0x71, 0xE2, 0xA5);
 pub const TEXT: C = C::from_rgb(0xF2, 0xF3, 0xF5);
-pub const MUTED: C = C::from_rgb(0xB4, 0xBE, 0xD0);
-pub const BORDER: C = C::from_rgb(0x42, 0x4C, 0x61);
-pub const PRIMARY_INK: C = C::from_rgb(0x22, 0x1B, 0x08);
-pub const RADIUS: u8 = 13;
+pub const MUTED: C = C::from_gray(226);
+pub const BORDER: C = C::from_gray(175);
+pub const PRIMARY_INK: C = C::from_gray(26);
+pub const RADIUS: u8 = 18;
+pub const PILL_RADIUS: u8 = 100;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Appearance {
@@ -30,8 +31,8 @@ impl Default for Appearance {
             glass: false,
             frosted: false,
             light: false,
-            accent: Accent::Amber,
-            tint: 60,
+            accent: Accent::Clear,
+            tint: 20,
             reduced_motion: false,
         }
     }
@@ -50,19 +51,21 @@ pub fn configure(ctx: &egui::Context, next: Appearance) {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Accent {
-    #[default]
     Amber,
     Blue,
     Mint,
+    #[default]
+    Clear,
     Violet,
 }
 impl Accent {
     pub fn from_id(id: &str) -> Self {
         match id {
             "blue" => Self::Blue,
-            "mint" => Self::Mint,
+            "amber" => Self::Amber,
             "violet" => Self::Violet,
-            _ => Self::Amber,
+            "mint" => Self::Mint,
+            _ => Self::Clear,
         }
     }
 }
@@ -71,6 +74,10 @@ pub fn tone(color: C) -> C {
     if color == AMBER || color == AMBER_HOVER {
         let hover = color == AMBER_HOVER;
         return match (a.accent, a.light, hover) {
+            (Accent::Clear, false, false) => C::from_gray(235),
+            (Accent::Clear, false, true) => C::WHITE,
+            (Accent::Clear, true, false) => C::from_gray(45),
+            (Accent::Clear, true, true) => C::from_gray(25),
             (Accent::Amber, false, false) => AMBER,
             (Accent::Amber, false, true) => AMBER_HOVER,
             (Accent::Amber, true, false) => C::from_rgb(0x86, 0x4A, 0x08),
@@ -79,8 +86,8 @@ pub fn tone(color: C) -> C {
             (Accent::Blue, false, true) => C::from_rgb(0xC4, 0xDF, 0xFF),
             (Accent::Blue, true, false) => C::from_rgb(0x20, 0x4E, 0x95),
             (Accent::Blue, true, true) => C::from_rgb(0x2B, 0x62, 0xA8),
-            (Accent::Mint, false, false) => C::from_rgb(0x85, 0xE2, 0xB6),
-            (Accent::Mint, false, true) => C::from_rgb(0xB6, 0xF5, 0xD4),
+            (Accent::Mint, false, false) => C::from_rgb(0x75, 0xE1, 0xA7),
+            (Accent::Mint, false, true) => C::from_rgb(0xB2, 0xF7, 0xCA),
             (Accent::Mint, true, false) => C::from_rgb(0x16, 0x6B, 0x48),
             (Accent::Mint, true, true) => C::from_rgb(0x20, 0x78, 0x50),
             (Accent::Violet, false, false) => C::from_rgb(0xC4, 0xAB, 0xFF),
@@ -89,17 +96,24 @@ pub fn tone(color: C) -> C {
             (Accent::Violet, true, true) => C::from_rgb(0x6C, 0x49, 0xAD),
         };
     }
+    if a.accent == Accent::Clear && color == READY {
+        return if a.light {
+            C::from_gray(55)
+        } else {
+            C::from_gray(230)
+        };
+    }
     if !a.light {
         return color;
     }
     match color {
-        BG => C::from_rgb(0xEA, 0xED, 0xF4),
-        SIDEBAR => C::from_rgb(0xE1, 0xE6, 0xF0),
-        CARD => C::from_rgb(0xFA, 0xFB, 0xFE),
-        HOVER => C::from_rgb(0xD7, 0xE1, 0xF3),
-        BORDER => C::from_rgb(0xB4, 0xC1, 0xD6),
+        BG => C::from_rgb(0xE9, 0xED, 0xEC),
+        SIDEBAR => C::from_rgb(0xE1, 0xE7, 0xE5),
+        CARD => C::from_rgb(0xF8, 0xFB, 0xFA),
+        HOVER => C::from_rgb(0xD2, 0xE1, 0xDC),
+        BORDER => C::from_rgb(0x94, 0xA7, 0xA0),
         TEXT => C::from_rgb(0x1C, 0x28, 0x3D),
-        MUTED => C::from_rgb(0x4C, 0x5D, 0x76),
+        MUTED => C::from_rgb(0x4C, 0x5A, 0x56),
         PRIMARY_INK => C::WHITE,
         LIVE => C::from_rgb(0xA8, 0x24, 0x30),
         READY => C::from_rgb(0x1C, 0x6D, 0x39),
@@ -114,33 +128,46 @@ pub fn surface(color: C) -> C {
         return tone(color);
     }
     if color == BORDER {
-        return C::from_white_alpha(52);
+        return C::from_white_alpha(160);
     }
-    let base = ((u16::from(a.tint.clamp(45, 90)) * 255) / 100) as u8;
-    let base = if a.frosted {
-        base.saturating_add(32).min(242)
-    } else {
-        base
-    };
-    let alpha = if color == BG {
-        base
-    } else if color == SIDEBAR {
-        base.saturating_add(12).min(247)
+    // Transparent layered silver; the underlying native acrylic alone provides blur.
+    let t = f32::from(a.tint.clamp(10, 90)) / 100.;
+    let n = if a.frosted { 24. } else { 0. };
+    if color == BG {
+        return C::from_black_alpha((6. + t * 70. + n).round() as u8);
+    }
+    let alpha = if color == SIDEBAR {
+        10. + t * 66.
     } else if color == CARD {
-        base.saturating_add(20).min(248)
+        14. + t * 70.
     } else if color == HOVER {
-        base.saturating_add(35).min(250)
+        25. + t * 100.
     } else {
-        255
+        return tone(color);
     };
-    C::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+    C::from_white_alpha((alpha + n).round() as u8)
+}
+/// Primary action material: clear in the neutral glass theme, colored only when explicitly selected.
+pub fn primary_fill(hover: f32) -> C {
+    if appearance().glass && appearance().accent == Accent::Clear {
+        blend(surface(CARD), surface(HOVER), hover)
+    } else {
+        blend(tone(AMBER), tone(AMBER_HOVER), hover)
+    }
+}
+pub fn primary_ink() -> C {
+    if appearance().glass && appearance().accent == Accent::Clear {
+        tone(TEXT)
+    } else {
+        tone(PRIMARY_INK)
+    }
 }
 pub fn shadow() -> egui::epaint::Shadow {
     egui::epaint::Shadow {
-        offset: [0, 3],
-        blur: 12,
+        offset: [0, 4],
+        blur: 14,
         spread: 0,
-        color: C::from_black_alpha(28),
+        color: C::from_black_alpha(if appearance().glass { 42 } else { 23 }),
     }
 }
 pub fn animated(ui: &egui::Ui, response: &egui::Response) -> f32 {
@@ -154,7 +181,7 @@ pub fn animated(ui: &egui::Ui, response: &egui::Response) -> f32 {
     ui.ctx().animate_bool_with_time(
         response.id,
         response.hovered() || response.has_focus(),
-        0.15,
+        0.22,
     )
 }
 pub fn blend(a: C, b: C, t: f32) -> C {
@@ -166,10 +193,10 @@ pub fn install(ctx: &egui::Context) {
     style.animation_time = if appearance().reduced_motion {
         0.
     } else {
-        0.15
+        0.22
     };
     style.spacing.item_spacing = Vec2::new(9.0, 9.0);
-    style.spacing.button_padding = Vec2::new(12.0, 7.0);
+    style.spacing.button_padding = Vec2::new(14.0, 7.0);
     style.spacing.interact_size = Vec2::new(44.0, 34.0);
     style.spacing.menu_margin = egui::Margin::same(8);
     style
@@ -194,13 +221,20 @@ pub fn install(ctx: &egui::Context) {
     };
     vis.override_text_color = Some(tone(TEXT));
     // Keep popups and editable fields opaque for reliable text readability.
-    vis.window_fill = tone(CARD);
+    vis.window_fill = if appearance().glass {
+        C::from_black_alpha(205)
+    } else {
+        tone(CARD)
+    };
+    vis.window_corner_radius = egui::CornerRadius::same(22);
+    vis.window_shadow = shadow();
+    vis.popup_shadow = shadow();
     vis.panel_fill = surface(BG);
-    vis.extreme_bg_color = tone(BG);
+    vis.extreme_bg_color = surface(HOVER);
     vis.faint_bg_color = surface(CARD);
-    vis.code_bg_color = tone(SIDEBAR);
-    vis.window_stroke = Stroke::new(1.0f32, surface(BORDER));
-    vis.selection.bg_fill = blend(tone(CARD), tone(AMBER), 0.22);
+    vis.code_bg_color = surface(SIDEBAR);
+    vis.window_stroke = Stroke::new(1.4f32, surface(BORDER));
+    vis.selection.bg_fill = primary_fill(0.7);
     vis.selection.stroke = Stroke::new(1.0f32, tone(AMBER));
     vis.hyperlink_color = tone(AMBER_HOVER);
     for w in [
@@ -210,8 +244,8 @@ pub fn install(ctx: &egui::Context) {
         &mut vis.widgets.active,
         &mut vis.widgets.open,
     ] {
-        w.corner_radius = egui::CornerRadius::same(RADIUS);
-        w.bg_stroke = Stroke::new(1.0f32, surface(BORDER));
+        w.corner_radius = egui::CornerRadius::same(PILL_RADIUS);
+        w.bg_stroke = Stroke::new(1.1f32, surface(BORDER));
         w.fg_stroke = Stroke::new(1.0f32, tone(TEXT));
     }
     vis.widgets.noninteractive.bg_fill = surface(SIDEBAR);
@@ -221,27 +255,237 @@ pub fn install(ctx: &egui::Context) {
     vis.widgets.inactive.weak_bg_fill = surface(CARD);
     vis.widgets.hovered.bg_fill = surface(HOVER);
     vis.widgets.hovered.weak_bg_fill = surface(HOVER);
-    vis.widgets.hovered.bg_stroke.color = C::from_rgb(0x41, 0x46, 0x57);
+    vis.widgets.hovered.bg_stroke.color = if appearance().light {
+        tone(BORDER)
+    } else {
+        C::from_white_alpha(230)
+    };
     vis.widgets.active.bg_fill = surface(HOVER);
     vis.widgets.active.weak_bg_fill = surface(HOVER);
     vis.widgets.active.bg_stroke.color = tone(AMBER);
+    vis.widgets.active.expansion = if appearance().reduced_motion {
+        0.0
+    } else {
+        1.0
+    };
+    vis.widgets.hovered.expansion = if appearance().reduced_motion {
+        0.0
+    } else {
+        0.6
+    };
     vis.widgets.open.bg_fill = surface(HOVER);
     vis.widgets.open.weak_bg_fill = surface(HOVER);
     style.visuals = vis;
     ctx.set_style(style);
 }
 
-pub fn card() -> egui::Frame {
-    egui::Frame::new()
-        .fill(surface(CARD))
-        .stroke(Stroke::new(1.0f32, surface(BORDER)))
-        .shadow(shadow())
-        .corner_radius(RADIUS)
-        .inner_margin(egui::Margin::same(16))
+/// The material is layered onto the DWM acrylic; never sample the desktop.
+/// The highlights are geometry, not a second translucent window or a shader.
+pub struct GlassFrame {
+    frame: egui::Frame,
+    radius: u8,
+}
+impl GlassFrame {
+    pub fn inner_margin(mut self, margin: impl Into<egui::Margin>) -> Self {
+        self.frame = self.frame.inner_margin(margin);
+        self
+    }
+    pub fn corner_radius(mut self, radius: u8) -> Self {
+        self.radius = radius;
+        self.frame = self.frame.corner_radius(radius);
+        self
+    }
+    pub fn show<R>(
+        self,
+        ui: &mut egui::Ui,
+        content: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> egui::InnerResponse<R> {
+        let response = self.frame.show(ui, content);
+        let rect = response.response.rect;
+        if ui.is_rect_visible(rect) {
+            edge_finish(ui.painter(), rect, f32::from(self.radius));
+        }
+        response
+    }
+}
+
+/// Shared material for all dashboard routes, settings, menus and notifications.
+pub fn glass_frame(color: C, radius: u8) -> GlassFrame {
+    GlassFrame {
+        frame: egui::Frame::new()
+            .fill(surface(color))
+            .stroke(Stroke::new(1.15_f32, surface(BORDER)))
+            .shadow(shadow())
+            .corner_radius(radius)
+            .inner_margin(egui::Margin::same(16)),
+        radius,
+    }
+}
+
+pub fn card() -> GlassFrame {
+    glass_frame(CARD, RADIUS)
+}
+
+/// Draw an inner rim and a curved specular highlight without obscuring content.
+/// For the opaque/accessibility fallback both are static and neutral.
+pub fn edge_finish(p: &egui::Painter, rect: egui::Rect, radius: f32) {
+    use egui::{pos2, CornerRadius, Shape, StrokeKind};
+    if rect.width() < 12. || rect.height() < 8. {
+        return;
+    }
+    let r = rect.shrink(1.8);
+    let radius = (radius - 1.8)
+        .max(0.)
+        .min(r.height() * 0.5)
+        .min(r.width() * 0.5);
+    let light = appearance().light;
+    p.rect_stroke(
+        r,
+        CornerRadius::same(radius as u8),
+        Stroke::new(
+            0.7_f32,
+            if light {
+                C::from_black_alpha(15)
+            } else {
+                C::from_white_alpha(60)
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    let highlight = if light {
+        C::from_white_alpha(220)
+    } else {
+        C::from_white_alpha(if appearance().glass { 235 } else { 145 })
+    };
+    let mut pts = Vec::with_capacity(11);
+    let c = pos2(r.left() + radius, r.top() + radius);
+    for i in 0..=8 {
+        let t = std::f32::consts::PI + std::f32::consts::FRAC_PI_2 * i as f32 / 8.;
+        pts.push(c + Vec2::new(t.cos(), t.sin()) * radius);
+    }
+    pts.push(pos2(
+        (r.left() + r.width() * 0.55).max(r.left() + radius),
+        r.top(),
+    ));
+    p.add(Shape::line(pts, Stroke::new(1.2_f32, highlight)));
+    let c = pos2(r.right() - radius, r.bottom() - radius);
+    let mut pts = vec![pos2(
+        (r.left() + r.width() * 0.54).min(r.right() - radius),
+        r.bottom(),
+    )];
+    for i in 0..=8 {
+        let t = std::f32::consts::FRAC_PI_2 * (1. - i as f32 / 8.);
+        pts.push(c + Vec2::new(t.cos(), t.sin()) * radius);
+    }
+    p.add(Shape::line(
+        pts,
+        Stroke::new(1.05_f32, highlight.gamma_multiply(0.72)),
+    ));
+}
+
+/// Pure geometry, with the deformation constrained to the stable control rectangle.
+fn pill_outline(
+    rect: egui::Rect,
+    motion: f32,
+    anchor: f32,
+) -> Option<(egui::Rect, f32, f32, Vec<egui::Pos2>)> {
+    use egui::pos2;
+    if rect.width() < 12. || rect.height() < 16. {
+        return None;
+    }
+    let r = rect.shrink(1.4);
+    let motion = motion.clamp(0., 1.);
+    let anchor = anchor.clamp(0.18, 0.82);
+    let radius = (r.height() * 0.5 - 1.8).min(r.width() * 0.5).max(1.);
+    let top = r.top();
+    let bottom = r.bottom() - 4.5;
+    let rad = radius.min((bottom - top) * 0.5);
+    let mut border = Vec::with_capacity(42);
+    let corners = [
+        (pos2(r.left() + rad, top + rad), std::f32::consts::PI),
+        (pos2(r.right() - rad, top + rad), 1.5 * std::f32::consts::PI),
+        (pos2(r.right() - rad, bottom - rad), 0.),
+        (
+            pos2(r.left() + rad, bottom - rad),
+            std::f32::consts::FRAC_PI_2,
+        ),
+    ];
+    for (index, (c, start)) in corners.into_iter().enumerate() {
+        if index == 3 {
+            // Subtle smooth bulge along the lower edge, as seen in the reference.
+            let span = (r.width() - 2. * rad).max(0.);
+            for i in 1..16 {
+                let t = i as f32 / 16.;
+                let distance = ((t - anchor).abs() / 0.40).clamp(0., 1.);
+                let dome = (0.5 + 0.5 * (std::f32::consts::PI * distance).cos())
+                    * (std::f32::consts::PI * t).sin();
+                border.push(pos2(
+                    r.right() - rad - span * t,
+                    bottom + 4.2 * motion * dome,
+                ));
+            }
+        }
+        for i in 0..=8 {
+            let t = start + std::f32::consts::FRAC_PI_2 * i as f32 / 8.;
+            border.push(c + Vec2::new(t.cos(), t.sin()) * rad);
+        }
+    }
+    Some((r, top, bottom, border))
+}
+
+/// An elastic, rounded capsule. All deformation stays inside the stable hit box.
+/// One small fan of colored triangles plus strokes; no offscreen buffers or polling.
+pub fn liquid_pill(p: &egui::Painter, rect: egui::Rect, fill: C, hover: f32, focus: bool) {
+    use egui::{pos2, Mesh, Shape};
+    let motion = if appearance().reduced_motion {
+        0.
+    } else {
+        hover.clamp(0., 1.)
+    };
+    // Use real pointer position, not input injection or screen sampling. Focus and idle use center.
+    let anchor = if motion > 0.01 {
+        p.ctx()
+            .input(|i| i.pointer.hover_pos())
+            .filter(|pos| rect.contains(*pos))
+            .map_or(0.5, |pos| 1. - (pos.x - rect.left()) / rect.width().max(1.))
+    } else {
+        0.5
+    };
+    let Some((r, top, bottom, border)) = pill_outline(rect, motion, anchor) else {
+        return;
+    };
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(pos2(r.center().x, (top + bottom) * 0.5), fill);
+    for pt in &border {
+        let t = ((pt.y - top) / (bottom - top).max(1.)).clamp(0., 1.);
+        let top_tint = C::from_rgba_unmultiplied(245, 245, 245, fill.a());
+        let low_tint = C::from_rgba_unmultiplied(18, 18, 18, fill.a());
+        let c = if t < 0.5 {
+            blend(fill, top_tint, (1. - 2. * t) * 0.14)
+        } else {
+            blend(fill, low_tint, (2. * t - 1.) * 0.09)
+        };
+        mesh.colored_vertex(*pt, c);
+    }
+    for i in 0..border.len() {
+        mesh.add_triangle(0, i as u32 + 1, ((i + 1) % border.len()) as u32 + 1);
+    }
+    p.add(Shape::mesh(mesh));
+    let rim = if focus {
+        tone(AMBER)
+    } else if appearance().light {
+        tone(BORDER)
+    } else {
+        C::from_white_alpha((160. + 80. * hover.clamp(0., 1.)) as u8)
+    };
+    p.add(Shape::closed_line(
+        border,
+        Stroke::new(if focus { 2.1_f32 } else { 1.35_f32 }, rim),
+    ));
 }
 
 pub fn secondary(label: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(label).size(12.).strong()).corner_radius(RADIUS)
+    egui::Button::new(RichText::new(label).size(12.).strong()).corner_radius(PILL_RADIUS)
 }
 
 pub fn section_title(ui: &mut egui::Ui, name: &str, description: &str) {
@@ -249,7 +493,7 @@ pub fn section_title(ui: &mut egui::Ui, name: &str, description: &str) {
     if !description.is_empty() {
         ui.label(RichText::new(description).color(tone(MUTED)).size(13.0));
     }
-    ui.add_space(13.0);
+    ui.add_space(14.0);
 }
 
 #[derive(Clone, Copy)]
@@ -416,6 +660,59 @@ pub fn icon(p: &egui::Painter, icon: Icon, rect: egui::Rect, color: C) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn elastic_outline_respects_hit_box_and_moves_towards_hover() {
+        let rect = egui::Rect::from_min_size(egui::pos2(20., 40.), egui::vec2(180., 40.));
+        let (_, _, _, idle) = pill_outline(rect, 0., 0.5).unwrap();
+        let (_, _, _, left) = pill_outline(rect, 1., 0.78).unwrap();
+        let (_, _, _, right) = pill_outline(rect, 1., 0.22).unwrap();
+        assert_eq!(idle.len(), left.len());
+        assert_eq!(left.len(), right.len());
+        for p in idle.iter().chain(&left).chain(&right) {
+            assert!(rect.contains(*p), "{p:?}");
+        }
+        let max_y = |points: &[egui::Pos2]| {
+            points
+                .iter()
+                .max_by(|a, b| a.y.total_cmp(&b.y))
+                .copied()
+                .unwrap()
+        };
+        assert!(max_y(&left).y > max_y(&idle).y + 1.);
+        assert!(max_y(&left).x < max_y(&right).x);
+        assert!(pill_outline(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(5., 5.)),
+            1.,
+            0.5
+        )
+        .is_none());
+    }
+    #[test]
+    fn clear_glass_controls_are_neutral_and_translucent() {
+        APPEARANCE.with(|p| {
+            p.set(Appearance {
+                glass: true,
+                accent: Accent::Clear,
+                tint: 20,
+                ..Appearance::default()
+            })
+        });
+        let neutral = |c: C| c.r() == c.g() && c.g() == c.b();
+        for c in [
+            surface(BG),
+            surface(SIDEBAR),
+            surface(CARD),
+            surface(HOVER),
+            primary_fill(0.),
+            primary_fill(1.),
+        ] {
+            assert!(neutral(c) && c.a() < 65, "{c:?}");
+        }
+        assert!(neutral(tone(AMBER)) && neutral(tone(READY)));
+        assert_eq!(primary_ink(), tone(TEXT));
+        APPEARANCE.with(|p| p.set(Appearance::default()));
+    }
+
     #[test]
     fn native_failure_fallback_surfaces_are_opaque() {
         APPEARANCE.with(|p| p.set(Appearance::default()));

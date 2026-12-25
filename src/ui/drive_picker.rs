@@ -1,7 +1,7 @@
 //! Drive destination picker. Network calls are requested asynchronously from the tray backend.
 use super::uploads::display_text;
 use crate::ui_model::{AppEvent, FolderPage, FolderRow, Snapshot, UiCommand};
-use eframe::egui::{self, Align, Frame, Layout, Margin, RichText, ScrollArea, TextEdit, Ui};
+use eframe::egui::{self, Align, Layout, Margin, RichText, ScrollArea, TextEdit, Ui};
 use std::collections::HashSet;
 use std::{
     sync::mpsc::Sender,
@@ -880,11 +880,9 @@ impl DrivePicker {
     }
 }
 
-fn surface(ui: &Ui) -> Frame {
-    Frame::new()
-        .fill(ui.visuals().faint_bg_color)
-        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-        .corner_radius(14)
+fn surface(_ui: &Ui) -> super::theme::GlassFrame {
+    super::theme::card()
+        .corner_radius(22)
         .inner_margin(Margin::same(11))
 }
 

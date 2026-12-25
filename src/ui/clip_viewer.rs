@@ -1,7 +1,7 @@
 //! Clip detail view. The timeline shows cached real video frames; playback uses the Windows player.
 use super::library::{
     byte_label, date_label, duration_label, full_uv, game_label, paint_texture, position_label,
-    send, status_display, TextureCache, ACTIVE, BORDER, CARD, GOLD, INK, MUTED, PANEL, RED,
+    send, status_display, TextureCache, ACTIVE, BORDER, GOLD, INK, MUTED, PANEL, RED,
 };
 use super::theme;
 use crate::ui_model::{ClipRow, ClipStatus, UiCommand};
@@ -202,7 +202,7 @@ impl ClipViewer {
                 Stroke::new(
                     1.0_f32,
                     if response.hovered() {
-                        Color32::from_rgb(0xFF, 0xD4, 0x91)
+                        theme::tone(GOLD)
                     } else {
                         Color32::WHITE
                     },
@@ -215,7 +215,7 @@ impl ClipViewer {
                     at + vec2(-5.0, 8.0),
                 ],
                 if response.hovered() {
-                    Color32::from_rgb(0xFF, 0xD4, 0x91)
+                    theme::tone(GOLD)
                 } else {
                     Color32::WHITE
                 },
@@ -420,11 +420,9 @@ impl ClipViewer {
 }
 
 fn metadata(ui: &mut Ui, clip: &ClipRow) {
-    egui::Frame::new()
-        .fill(theme::surface(CARD))
-        .stroke(Stroke::new(1.0_f32, theme::surface(BORDER)))
-        .corner_radius(10)
-        .inner_margin(14)
+    theme::card()
+        .corner_radius(22)
+        .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(

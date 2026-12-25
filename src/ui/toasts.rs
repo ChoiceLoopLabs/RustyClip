@@ -1,7 +1,5 @@
-use super::theme::{self, Icon, AMBER, BORDER, CARD, LIVE, READY, TEXT};
-use eframe::egui::{
-    self, vec2, Align2, Area, Color32, Frame, Id, Margin, Order, RichText, Sense, Stroke,
-};
+use super::theme::{self, Icon, AMBER, LIVE, READY, TEXT};
+use eframe::egui::{self, vec2, Align2, Area, Color32, Id, Margin, Order, RichText, Sense};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -91,10 +89,8 @@ impl Toasts {
                     let opacity = (seconds / 0.22).clamp(0., 1.);
                     ui.scope(|ui| {
                         ui.multiply_opacity(opacity);
-                        Frame::new()
-                            .fill(theme::surface(CARD))
-                            .stroke(Stroke::new(1.0f32, theme::surface(BORDER)))
-                            .corner_radius(9_u8)
+                        theme::card()
+                            .corner_radius(24)
                             .inner_margin(Margin::symmetric(10, 9))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -123,8 +119,8 @@ impl Toasts {
                                     if res.hovered() {
                                         ui.painter().rect_filled(
                                             hit,
-                                            5_u8,
-                                            Color32::from_white_alpha(12),
+                                            100_u8,
+                                            Color32::from_white_alpha(28),
                                         );
                                     }
                                     theme::icon(

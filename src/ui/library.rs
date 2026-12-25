@@ -561,20 +561,16 @@ fn matches_game(clip: &ClipRow, filter: &str) -> bool {
     filter.is_empty() || game_key(clip) == filter
 }
 fn dashboard_chip(ui: &mut Ui, label: String, color: Color32) {
-    egui::Frame::new()
-        .fill(theme::surface(CARD))
-        .stroke(Stroke::new(1.0f32, theme::surface(BORDER)))
-        .corner_radius(20)
+    theme::card()
+        .corner_radius(24)
         .inner_margin(egui::Margin::symmetric(10, 5))
         .show(ui, |ui| {
             ui.label(RichText::new(label).color(color).size(12.).strong());
         });
 }
 fn empty_state(ui: &mut Ui, empty: bool) {
-    egui::Frame::new()
-        .fill(theme::surface(CARD))
-        .stroke(Stroke::new(1.0_f32, theme::surface(BORDER)))
-        .corner_radius(16)
+    theme::card()
+        .corner_radius(22)
         .inner_margin(22)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -615,7 +611,7 @@ fn grid_tile(
         pos2(image.max.x - 56.0, image.max.y - 27.0),
         vec2(49.0, 20.0),
     );
-    painter.rect_filled(chip, 4, theme::tone(PANEL));
+    theme::liquid_pill(&painter, chip, theme::tone(PANEL), 0., false);
     painter.text(
         chip.center(),
         Align2::CENTER_CENTER,
@@ -717,11 +713,12 @@ fn tile(ui: &mut Ui, clip: &ClipRow, size: egui::Vec2) -> (Rect, Response) {
     };
     ui.painter_at(rect).rect(
         rect,
-        15,
+        21,
         fill,
-        Stroke::new(1.0_f32, edge),
+        Stroke::new(1.2_f32, edge),
         StrokeKind::Inside,
     );
+    theme::edge_finish(ui.painter(), rect, 21.);
     (rect, response)
 }
 

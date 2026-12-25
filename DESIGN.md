@@ -1,11 +1,9 @@
-# Dashboard design
+# RustyClip design - clear glass presentation
 
-Mode: Operate. The surface is for a quick glance between games on a dark Windows desktop. Black graphite is the ground; the edges are smoked silver glass. A restrained cool accent identifies recorder state and focus instead of tinting every control.
+Mode: Operate; readable controls between games. The native Rust/egui implementation uses a neutral translucent silver material with bright curved outlines and round controls. Windows Desktop Acrylic provides compositor-managed blur, without desktop sampling or a new compositor.
 
-- Lead with the rolling replay and a single obvious clip action. Its remaining space, keyboard shortcut, and actual readiness should be legible before setup details.
-- Keep routine commands secondary and use Win32 button semantics, readable labels, and focus rings.
-- Expose the local/Drive mode separately from the transient status line. Never invent device status, clips, or throughput values.
-- Prefer the Windows native dark frame and system backdrop when supported. Draw dark fallback surfaces without making normal Windows 10 use dependent on blur.
-- Hide on close, reopen via the tray or Start, and keep recording status truthful across pause/recovery.
-
-\n## Studio visual direction (0.3)\n\nMedal-inspired, not Medal-branded. Use black #0F1014, neutral sidebar #14151B, card #1B1D26, hover #232633, and amber #F5C518 as the primary action, with red or green only for real status. Studio closes independently from the recorder.\n
+- Unified material across Home, clip library/list/grid, game groups, uploads, Drive folder picker, all settings sections and clip metadata/dialogs/toasts. Clear silver is the default accent for new profiles; all existing accent/appearance settings remain honored. Solid dark/light and frosted materials still work.
+- Floating capsule toolbar, rounded navigation rail, curved bright rims, and neutral translucent primary Clip Now. Capsule hover geometry is local and pointer-centered; stable hit areas, keyboard focus, reduced-motion and performance settings remain intact.
+- The app draws small gradient triangle fans and antialiased edge strokes over the native backdrop. If Acrylic is unavailable or disabled, the app paints opaque neutral surfaces. The styling does not depend on unsupported blur APIs. Menus use stronger contrast for readability. Glass tint supports 10-90%, default 20% for fresh profiles.
+- Media content remains original. The native Media Foundation player retains playback/volume/fullscreen/external-player controls with coordinating rounded Win32 control chrome; the media rendering area stays opaque. Legacy dashboard is an opaque neutral silver fallback. Recorder, video encoding/audio, queue, auth, hotkey, catalog and privacy/storage behavior are unchanged.
+- Keep existing hide/close/tray and settings behavior. Never invent device status or recordings. Avoid extra idle repaint loops, texture sampling or decoration that obscures useful information.

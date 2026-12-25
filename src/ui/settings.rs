@@ -8,7 +8,7 @@ use std::{
 use eframe::egui::{self, RichText};
 use global_hotkey::hotkey::HotKey;
 
-use super::theme::{self, AMBER, LIVE, MUTED, PRIMARY_INK, RADIUS, READY, TEXT};
+use super::theme::{self, AMBER, LIVE, MUTED, PILL_RADIUS, PRIMARY_INK, READY, TEXT};
 use crate::ui_model::{AppEvent, SettingsData, Snapshot, UiCommand};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -226,7 +226,7 @@ impl SettingsView {
                     && !self.external_change
                     && validation.is_none()
                 {
-                    theme::tone(PRIMARY_INK)
+                    theme::primary_ink()
                 } else {
                     theme::tone(MUTED)
                 },
@@ -238,12 +238,12 @@ impl SettingsView {
                     && !self.external_change
                     && validation.is_none()
                 {
-                    theme::tone(AMBER)
+                    theme::primary_fill(0.4)
                 } else {
                     theme::surface(theme::CARD)
                 },
             )
-            .corner_radius(RADIUS);
+            .corner_radius(PILL_RADIUS);
             if ui
                 .add_enabled(
                     dirty
@@ -395,10 +395,10 @@ impl SettingsView {
                 }
                 ui.add_enabled_ui(matches!(cfg.appearance_mode.as_str(), "liquid" | "frosted") && !cfg.performance_mode, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Dark tint");
-                    ui.add(egui::Slider::new(&mut cfg.glass_tint, 45..=90).suffix("%"));
+                    ui.label("Glass tint");
+                    ui.add(egui::Slider::new(&mut cfg.glass_tint, 10..=90).suffix("%"));
                 });
-                helper(ui, "Frosted Glass uses a denser tint than Liquid Glass. Native blur radius is controlled by Windows.");
+                helper(ui, "Frosted Glass uses a denser silver tint than Liquid Glass. The luminous rims and elastic capsules are drawn locally; Windows controls native blur.");
             });
                 ui.separator();
                 ui.label(egui::RichText::new("Accent color").strong());
@@ -406,6 +406,7 @@ impl SettingsView {
                     for (id, name) in [
                         ("amber", "Amber"),
                         ("blue", "Ice Blue"),
+                        ("clear", "Clear / silver"),
                         ("mint", "Mint"),
                         ("violet", "Violet"),
                     ] {
@@ -417,7 +418,7 @@ impl SettingsView {
         card(
             ui,
             "Motion & efficiency",
-            "Choose responsiveness and performance without affecting recording.",
+            "Choose subtle elastic motion and efficiency without affecting recording.",
             |ui| {
                 ui.checkbox(&mut cfg.animations_enabled, "Enable interface animations");
                 ui.checkbox(&mut cfg.reduce_motion, "Reduce interface animations");
@@ -1330,12 +1331,12 @@ fn validate(settings: &SettingsData) -> Option<&'static str> {
         "liquid" | "frosted" | "dark" | "light"
     ) || !matches!(
         settings.accent_color.as_str(),
-        "amber" | "blue" | "mint" | "violet"
+        "clear" | "amber" | "blue" | "mint" | "violet"
     ) {
         return Some("Choose a supported appearance and accent color.");
     }
-    if !(45..=90).contains(&settings.glass_tint) {
-        return Some("Dark tint must be between 45 and 90 percent.");
+    if !(10..=90).contains(&settings.glass_tint) {
+        return Some("Dark tint must be between 10 and 90 percent.");
     }
     if !(15..=300).contains(&settings.buffer_seconds) {
         return Some("Buffer length must be between 15 and 300 seconds.");

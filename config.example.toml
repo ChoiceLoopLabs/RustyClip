@@ -1,12 +1,12 @@
 # Saved as %APPDATA%\RimfallClip\config.toml (+ local data in %LOCALAPPDATA%).
 # Appearance: genuine system Desktop Acrylic when available.
 appearance_mode = "liquid" # liquid, frosted, dark, light
-accent_color = "amber" # amber, blue, mint, violet
+accent_color = "clear" # clear, amber, blue, mint, violet
 animations_enabled = true
 performance_mode = false
 follow_windows_appearance = false
 # Dark tint percentage (45-90); Windows controls the native backdrop blur itself.
-glass_tint = 60
+glass_tint = 20
 reduce_motion = false
 hotkey = "Alt+F10"
 start_buffer_on_launch = false

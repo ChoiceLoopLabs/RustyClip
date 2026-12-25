@@ -36,16 +36,20 @@ pub fn show(
         .exact_width(if compact { COMPACT } else { WIDTH })
         .frame(
             egui::Frame::new()
-                .fill(theme::surface(SIDEBAR))
+                .fill(theme::surface(theme::BG))
                 .inner_margin(egui::Margin::symmetric(12, 14)),
         )
         .show(ctx, |ui| {
             let outer = ui.max_rect();
-            ui.painter().vline(
-                outer.right() + 11.,
-                outer.y_range().expand(14.),
-                Stroke::new(1.0f32, theme::surface(BORDER)),
+            let shell = outer.expand2(vec2(7., 8.));
+            ui.painter().rect_filled(shell, 24, theme::surface(SIDEBAR));
+            ui.painter().rect_stroke(
+                shell,
+                24,
+                Stroke::new(1.1_f32, theme::surface(BORDER)),
+                StrokeKind::Inside,
             );
+            theme::edge_finish(ui.painter(), shell, 24.);
             let short = ui.available_height() < 570.;
             now_playing(ui, snapshot, artwork, game_icon, compact, short, tx);
             ui.add_space(5.);
@@ -86,10 +90,7 @@ pub fn show(
             }
             if !compact && ui.available_height() >= 124. {
                 ui.add_space((ui.available_height() - 124.).max(2.));
-                egui::Frame::new()
-                    .fill(theme::surface(CARD))
-                    .stroke(Stroke::new(1.0f32, theme::surface(BORDER)))
-                    .corner_radius(14_u8)
+                theme::card()
                     .inner_margin(egui::Margin::same(11))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -314,7 +315,7 @@ fn now_playing(
         });
     }
     let p = ui.painter_at(r);
-    p.rect_filled(r, CornerRadius::same(13), theme::surface(CARD));
+    p.rect_filled(r, CornerRadius::same(19), theme::surface(CARD));
     let art = if compact || short {
         r.shrink(2.)
     } else {
@@ -323,7 +324,7 @@ fn now_playing(
 
     // Keep an intentionally dark neutral RustyClip card for all themes. This is branded
     // fallback UI, not an invented game cover or claimed official game icon.
-    p.rect_filled(art, CornerRadius::same(10), Color32::from_rgb(25, 32, 45));
+    p.rect_filled(art, CornerRadius::same(16), theme::surface(CARD));
     let fallback_icon = if desktop { Icon::Mark } else { Icon::Gamepad };
     let neutral_center = if compact {
         art.center()
@@ -335,7 +336,7 @@ fn now_playing(
         &p,
         fallback_icon,
         Rect::from_center_size(neutral_center, vec2(neutral_size, neutral_size)),
-        Color32::from_rgba_unmultiplied(254, 201, 105, if compact { 255 } else { 100 }),
+        theme::tone(AMBER).gamma_multiply(if compact { 1. } else { 0.58 }),
     );
     let texture = artwork.filter(|t| !desktop && sufficient_banner_resolution(t.size_vec2()));
     let now = ui.input(|input| input.time);
@@ -398,10 +399,11 @@ fn now_playing(
     );
     p.rect_stroke(
         r,
-        CornerRadius::same(13),
-        Stroke::new(1.0f32, theme::surface(BORDER)),
+        CornerRadius::same(19),
+        Stroke::new(1.2f32, theme::surface(BORDER)),
         StrokeKind::Inside,
     );
+    theme::edge_finish(&p, r, 19.);
 
     let game_icon = game_icon.filter(|_| !desktop);
     if compact {
@@ -529,7 +531,13 @@ fn audio_capture(ui: &mut egui::Ui, snap: &crate::ui_model::Snapshot, compact: b
         .map(|v| v.clamp(0., 1.));
     if compact {
         let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::click());
-        ui.painter().rect_filled(r, 11, theme::surface(CARD));
+        theme::liquid_pill(
+            ui.painter(),
+            r,
+            theme::surface(CARD),
+            theme::animated(ui, &response),
+            response.has_focus(),
+        );
         theme::icon(
             ui.painter(),
             Icon::Audio,
@@ -634,33 +642,21 @@ fn nav(
         )
     });
     let p = ui.painter();
-    let fill = if active {
-        theme::tone(AMBER).gamma_multiply(0.18)
-    } else {
-        theme::blend(
-            Color32::TRANSPARENT,
-            theme::surface(HOVER),
-            theme::animated(ui, &response),
-        )
-    };
-    p.rect_filled(r, CornerRadius::same(13), fill);
-    if active {
-        let marker = Rect::from_min_size(pos2(r.left() + 3., r.center().y - 10.), vec2(3., 20.));
-        p.rect_filled(marker, 2, theme::tone(AMBER));
-        p.rect_stroke(
-            r,
-            CornerRadius::same(13),
-            Stroke::new(1.0f32, theme::tone(AMBER).gamma_multiply(0.46)),
-            StrokeKind::Inside,
-        );
-    }
-    if response.has_focus() {
-        p.rect_stroke(
-            r.shrink(2.),
-            CornerRadius::same(6),
-            Stroke::new(1.0f32, theme::tone(AMBER)),
-            StrokeKind::Inside,
-        );
+    let hover = theme::animated(ui, &response);
+    if active || hover > 0.01 || response.has_focus() {
+        let fill = if active {
+            theme::blend(theme::surface(CARD), theme::primary_fill(0.1), 0.16)
+        } else {
+            theme::surface(HOVER).gamma_multiply(hover.max(if response.has_focus() {
+                0.65
+            } else {
+                0.0
+            }))
+        };
+        theme::liquid_pill(p, r, fill, hover, response.has_focus());
+        if active && !compact {
+            p.circle_filled(pos2(r.right() - 13., r.center().y), 3., theme::tone(AMBER));
+        }
     }
     let ink = if active {
         theme::tone(AMBER)
