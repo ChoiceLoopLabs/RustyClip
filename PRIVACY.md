@@ -1,6 +1,6 @@
 # RustyClip privacy notice
 
-**RustyClip is local-first.** No account is needed to record clips. This notice describes the desktop application, including optional network features. The 0.11.6 local-first beta is a pre-release. Public Google Drive sign-in is not enabled. The project is distributed by ChoiceLoopLabs; public support information is listed on the project's [privacy page](docs/privacy.html).
+**RustyClip is local-first.** No account is needed to record clips. This notice describes the desktop application, including optional network features. The 0.11.7 local-first beta is a pre-release. Public Google Drive sign-in is not enabled. The project is distributed by ChoiceLoopLabs; public support information is listed on the project's [privacy page](docs/privacy.html).
 
 ## What recording means
 

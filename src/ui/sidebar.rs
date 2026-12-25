@@ -14,141 +14,46 @@ pub enum Route {
     Drive,
 }
 
-pub const WIDTH: f32 = 210.;
-pub const COMPACT: f32 = 69.;
-
-pub fn show(
-    ctx: &egui::Context,
-    route: &mut Route,
-    drive_name: &str,
-    connected: bool,
-    compact: bool,
-    ready: bool,
-    hotkey: &str,
-    tx: &std::sync::mpsc::Sender<crate::ui_model::UiCommand>,
-    snapshot: &crate::ui_model::Snapshot,
-    artwork: Option<&TextureHandle>,
-    game_icon: Option<&TextureHandle>,
-) -> bool {
-    let mut open_audio = false;
+pub fn show(ctx: &egui::Context, route: &mut Route) -> bool {
+    let mut library_clicked = false;
     egui::SidePanel::left("rimfall-navigation")
         .resizable(false)
-        .exact_width(if compact { COMPACT } else { WIDTH })
+        .exact_width(43.)
         .frame(
             egui::Frame::new()
-                .fill(theme::surface(theme::BG))
-                .inner_margin(egui::Margin::symmetric(12, 14)),
+                .fill(theme::surface(SIDEBAR))
+                .inner_margin(egui::Margin::symmetric(3, 5)),
         )
         .show(ctx, |ui| {
-            let outer = ui.max_rect();
-            let shell = outer.expand2(vec2(7., 8.));
-            ui.painter().rect_filled(shell, 24, theme::surface(SIDEBAR));
-            ui.painter().rect_stroke(
-                shell,
-                24,
-                Stroke::new(1.1_f32, theme::surface(BORDER)),
-                StrokeKind::Inside,
-            );
-            theme::edge_finish(ui.painter(), shell, 24.);
-            let short = ui.available_height() < 570.;
-            now_playing(ui, snapshot, artwork, game_icon, compact, short, tx);
-            ui.add_space(5.);
-            if !compact {
-                ui.add_space(3.);
-                if super::clip_button(ui, ready, hotkey).clicked() && ready {
-                    let _ = tx.send(crate::ui_model::UiCommand::Clip);
-                }
-                ui.add_space(if short { 4. } else { 12. });
-            }
+            ui.spacing_mut().item_spacing.y = 5.;
             for (dest, icon, name) in [
                 (Route::Home, Icon::Home, "Home"),
-                (Route::Library, Icon::Library, "Clip Library"),
+                (Route::Library, Icon::Library, "Library"),
                 (Route::Games, Icon::Gamepad, "Games"),
+                (Route::Drive, Icon::Folder, "Google Drive"),
                 (Route::Uploads, Icon::Uploads, "Uploads"),
-                (Route::Drive, Icon::Folder, "Drive Folders"),
-                (Route::Settings, Icon::Settings, "Settings"),
             ] {
-                if nav(ui, name, icon, *route == dest, compact, short).clicked() {
+                if nav(ui, name, icon, *route == dest, true, true).clicked() {
                     *route = dest;
+                    library_clicked = dest == Route::Library;
                 }
-                ui.add_space(2.);
             }
-            // Keep the five navigation routes accessible even in a short window.
-            let free = ui.available_height();
-            if free >= (if compact { 42. } else { 98. }) {
-                let both = !compact && free >= 239.;
-                if both {
-                    ui.add_space((free - 239.).max(3.));
-                }
-                if audio_capture(ui, snapshot, compact) {
+            ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                if nav(
+                    ui,
+                    "Settings",
+                    Icon::Settings,
+                    *route == Route::Settings,
+                    true,
+                    true,
+                )
+                .clicked()
+                {
                     *route = Route::Settings;
-                    open_audio = true;
                 }
-                if both {
-                    ui.add_space(6.);
-                }
-            }
-            if !compact && ui.available_height() >= 124. {
-                ui.add_space((ui.available_height() - 124.).max(2.));
-                theme::card()
-                    .inner_margin(egui::Margin::same(11))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                            ui.horizontal(|ui| {
-                                let (mark, _) =
-                                    ui.allocate_exact_size(vec2(17., 17.), Sense::hover());
-                                theme::icon(
-                                    ui.painter(),
-                                    Icon::Folder,
-                                    mark,
-                                    if connected {
-                                        theme::tone(AMBER)
-                                    } else {
-                                        theme::tone(MUTED)
-                                    },
-                                );
-                                ui.label(
-                                    RichText::new("Drive destination")
-                                        .size(11.5)
-                                        .color(theme::tone(MUTED)),
-                                );
-                            });
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(if drive_name.trim().is_empty() {
-                                        if connected {
-                                            "No folder selected"
-                                        } else {
-                                            "Local storage"
-                                        }
-                                    } else {
-                                        drive_name
-                                    })
-                                    .color(theme::tone(TEXT))
-                                    .size(13.5)
-                                    .strong(),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(drive_name);
-                            ui.add_space(2.);
-                            let label = if connected {
-                                "Change folder"
-                            } else {
-                                "Connect or select"
-                            };
-                            if ui
-                                .add_sized([ui.available_width(), 30.], theme::secondary(label))
-                                .clicked()
-                            {
-                                *route = Route::Drive;
-                            }
-                        });
-                    });
-            }
+            });
         });
-    open_audio
+    library_clicked
 }
 
 fn cover_uv(size: egui::Vec2, target: egui::Vec2) -> Rect {
@@ -268,7 +173,7 @@ fn paint_game_icon(ui: &egui::Ui, texture: &TextureHandle, rect: Rect) {
     }
 }
 
-fn now_playing(
+pub(super) fn now_playing(
     ui: &mut egui::Ui,
     snap: &crate::ui_model::Snapshot,
     artwork: Option<&TextureHandle>,
@@ -315,7 +220,7 @@ fn now_playing(
         });
     }
     let p = ui.painter_at(r);
-    p.rect_filled(r, CornerRadius::same(19), theme::surface(CARD));
+    p.rect_filled(r, CornerRadius::same(19), theme::popup_card());
     let art = if compact || short {
         r.shrink(2.)
     } else {
@@ -324,7 +229,7 @@ fn now_playing(
 
     // Keep an intentionally dark neutral RustyClip card for all themes. This is branded
     // fallback UI, not an invented game cover or claimed official game icon.
-    p.rect_filled(art, CornerRadius::same(16), theme::surface(CARD));
+    p.rect_filled(art, CornerRadius::same(16), theme::popup_card());
     let fallback_icon = if desktop { Icon::Mark } else { Icon::Gamepad };
     let neutral_center = if compact {
         art.center()
@@ -524,7 +429,11 @@ fn now_playing(
     response.on_hover_text(tip);
 }
 
-fn audio_capture(ui: &mut egui::Ui, snap: &crate::ui_model::Snapshot, compact: bool) -> bool {
+pub(super) fn audio_capture(
+    ui: &mut egui::Ui,
+    snap: &crate::ui_model::Snapshot,
+    compact: bool,
+) -> bool {
     let level = snap
         .system_audio_level
         .filter(|v| v.is_finite())
@@ -630,7 +539,7 @@ fn nav(
     short: bool,
 ) -> egui::Response {
     let (r, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), if short { 31. } else { 43. }),
+        vec2(ui.available_width(), if short { 35. } else { 43. }),
         Sense::click(),
     );
     response.widget_info(|| {
@@ -644,7 +553,9 @@ fn nav(
     let p = ui.painter();
     let hover = theme::animated(ui, &response);
     if active || hover > 0.01 || response.has_focus() {
-        let fill = if active {
+        let fill = if theme::appearance().medal && active {
+            theme::active_rail()
+        } else if active {
             theme::blend(theme::surface(CARD), theme::primary_fill(0.1), 0.16)
         } else {
             theme::surface(HOVER).gamma_multiply(hover.max(if response.has_focus() {
@@ -653,7 +564,15 @@ fn nav(
                 0.0
             }))
         };
-        theme::liquid_pill(p, r, fill, hover, response.has_focus());
+        p.rect_filled(r.shrink(1.), 8, fill);
+        if response.has_focus() {
+            p.rect_stroke(
+                r.shrink(1.),
+                8,
+                Stroke::new(1.2_f32, theme::tone(TEXT)),
+                StrokeKind::Inside,
+            );
+        }
         if active && !compact {
             p.circle_filled(pos2(r.right() - 13., r.center().y), 3., theme::tone(AMBER));
         }

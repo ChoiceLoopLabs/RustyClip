@@ -37,7 +37,7 @@ impl Default for Config {
             clip_saved_sound: true,
             start_with_windows: false,
             close_to_tray: true,
-            appearance_mode: "liquid".into(),
+            appearance_mode: "medal".into(),
             accent_color: "clear".into(),
             animations_enabled: true,
             performance_mode: false,
@@ -631,7 +631,7 @@ impl Config {
     pub fn validate(&self, paths: &Paths) -> Result<()> {
         if !matches!(
             self.appearance_mode.as_str(),
-            "liquid" | "frosted" | "dark" | "light"
+            "medal" | "liquid" | "frosted" | "dark" | "light"
         ) || !matches!(
             self.accent_color.as_str(),
             "clear" | "amber" | "blue" | "mint" | "violet"
@@ -946,6 +946,34 @@ mod recovery_tests {
         assert_eq!(before.to_string(), after.to_string());
         assert!(paths.save_hotkey("invalid request").is_err());
         assert_eq!(fs::read_to_string(&paths.config)?, result);
+        Ok(())
+    }
+
+    #[test]
+    fn medal_mode_round_trip_retains_independent_glass_preferences() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().into(),
+        };
+        let cfg = paths.load_or_create()?;
+        assert_eq!(cfg.appearance_mode, "medal");
+        let mut ui = cfg.ui_settings();
+        ui.appearance_mode = "medal".into();
+        ui.accent_color = "clear".into();
+        ui.glass_tint = 20;
+        let next = cfg.with_ui(ui, &paths)?;
+        paths.save_ui_settings(&next)?;
+        let saved = paths.load()?;
+        saved.validate(&paths)?;
+        assert_eq!(saved.appearance_mode, "medal");
+        assert_eq!(saved.accent_color, "clear");
+        assert_eq!(saved.glass_tint, 20);
+        let mut ui = saved.ui_settings();
+        ui.appearance_mode = "liquid".into();
+        let next = saved.with_ui(ui, &paths)?;
+        paths.save_ui_settings(&next)?;
+        assert_eq!(paths.load()?.appearance_mode, "liquid");
         Ok(())
     }
 

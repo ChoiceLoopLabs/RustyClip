@@ -8,7 +8,7 @@ use std::{
 use eframe::egui::{self, RichText};
 use global_hotkey::hotkey::HotKey;
 
-use super::theme::{self, AMBER, LIVE, MUTED, PILL_RADIUS, PRIMARY_INK, READY, TEXT};
+use super::theme::{self, AMBER, MUTED, READY, TEXT};
 use crate::ui_model::{AppEvent, SettingsData, Snapshot, UiCommand};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -47,6 +47,9 @@ pub struct SettingsView {
 impl SettingsView {
     pub(super) fn sync_drive_identity(&mut self, snapshot: &Snapshot) {
         self.developer_folders.sync_identity(snapshot);
+    }
+    pub(super) fn open_recorder(&mut self) {
+        self.tab = SettingsTab::Recorder;
     }
     pub(super) fn open_audio(&mut self) {
         self.tab = SettingsTab::Audio;
@@ -210,11 +213,7 @@ impl SettingsView {
         if self.draft.is_none() {
             return;
         }
-        theme::section_title(
-            ui,
-            "Settings",
-            "Tune the replay buffer, audio, hotkey, and Google Drive without leaving RustyClip.",
-        );
+        ui.label(RichText::new("Settings").size(23.).strong());
 
         let dirty = self.draft != self.baseline;
         let validation = self.draft.as_ref().and_then(validate);
@@ -243,7 +242,7 @@ impl SettingsView {
                     theme::surface(theme::CARD)
                 },
             )
-            .corner_radius(PILL_RADIUS);
+            .corner_radius(theme::button_radius());
             if ui
                 .add_enabled(
                     dirty
@@ -284,20 +283,15 @@ impl SettingsView {
                     self.capturing = false;
                     self.notice = None;
                 }
-                helper(
-                    ui,
-                    if dirty {
-                        "Unsaved changes"
-                    } else {
-                        "Up to date"
-                    },
-                );
+                if dirty {
+                    helper(ui, "Unsaved changes");
+                }
             }
         });
         if self.external_change {
             ui.label(RichText::new("Settings changed outside this window. Load the current settings before applying edits.").color(theme::tone(AMBER)).small());
         } else if let Some(error) = validation {
-            ui.label(RichText::new(error).color(theme::tone(LIVE)).small());
+            ui.label(RichText::new(error).color(theme::warning_text()).small());
         }
         if let Some((ok, message)) = &self.notice {
             ui.label(
@@ -305,46 +299,104 @@ impl SettingsView {
                     .color(if *ok {
                         theme::tone(READY)
                     } else {
-                        theme::tone(LIVE)
+                        theme::warning_text()
                     })
                     .small(),
             );
         }
         ui.add_space(10.0);
-        ui.horizontal_wrapped(|ui| {
-            for (tab, label) in [
-                (SettingsTab::Appearance, "Appearance"),
-                (SettingsTab::Recorder, "Recorder"),
-                (SettingsTab::Audio, "Audio"),
-                (SettingsTab::Hotkeys, "Hotkeys"),
-                (SettingsTab::Drive, "Google Drive"),
-                (SettingsTab::System, "System"),
-                (SettingsTab::Advanced, "Advanced"),
-            ] {
-                ui.selectable_value(&mut self.tab, tab, label);
-            }
-        });
-        ui.add_space(6.0);
-
         let Some(mut cfg) = self.draft.take() else {
             return;
         };
-        // Leave the header visible while this area scrolls. Its keyboard/tab order
-        // is the same as the displayed order of the sections.
-        egui::ScrollArea::vertical()
-            .id_salt("settings_cards")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_enabled_ui(!self.waiting, |ui| match self.tab {
-                    SettingsTab::Appearance => self.appearance(ui, &mut cfg),
-                    SettingsTab::Recorder => self.recorder(ui, &mut cfg, snapshot, tx),
-                    SettingsTab::Audio => self.audio(ui, &mut cfg, snapshot, tx),
-                    SettingsTab::Hotkeys => self.hotkey(ui, &mut cfg, snapshot, tx),
-                    SettingsTab::Drive => self.drive(ui, &mut cfg, snapshot, tx),
-                    SettingsTab::System => self.system(ui, &mut cfg, tx),
-                    SettingsTab::Advanced => self.advanced(ui, snapshot, tx),
-                });
+        let compact = ui.available_width() < 505.;
+        let tabs = |ui: &mut egui::Ui, tab: &mut SettingsTab| {
+            for (section, rows) in [
+                (
+                    "Recording",
+                    &[
+                        (SettingsTab::Recorder, "Recorder & quality"),
+                        (SettingsTab::Hotkeys, "Capture hotkeys"),
+                        (SettingsTab::Audio, "Audio"),
+                    ][..],
+                ),
+                (
+                    "Cloud & storage",
+                    &[(SettingsTab::Drive, "Google Drive")][..],
+                ),
+                (
+                    "App settings",
+                    &[
+                        (SettingsTab::Appearance, "Appearance"),
+                        (SettingsTab::System, "System"),
+                        (SettingsTab::Advanced, "Advanced"),
+                    ][..],
+                ),
+            ] {
+                ui.label(
+                    RichText::new(section)
+                        .small()
+                        .strong()
+                        .color(theme::tone(MUTED)),
+                );
+                for (id, label) in rows {
+                    ui.selectable_value(tab, *id, *label);
+                }
+                ui.add_space(6.);
+            }
+        };
+        if compact {
+            ui.menu_button(
+                match self.tab {
+                    SettingsTab::Appearance => "Appearance",
+                    SettingsTab::Recorder => "Recorder & quality",
+                    SettingsTab::Audio => "Audio",
+                    SettingsTab::Hotkeys => "Capture hotkeys",
+                    SettingsTab::Drive => "Google Drive",
+                    SettingsTab::System => "System",
+                    SettingsTab::Advanced => "Advanced",
+                },
+                |ui| tabs(ui, &mut self.tab),
+            );
+        }
+        ui.horizontal_top(|ui| {
+            if !compact {
+                egui::Frame::new()
+                    .fill(theme::settings_rail())
+                    .corner_radius(8)
+                    .inner_margin(8)
+                    .show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(151., 1.),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(151.);
+                                ui.set_max_width(151.);
+                                tabs(ui, &mut self.tab);
+                            },
+                        );
+                    });
+            }
+            let content_width = ui.available_width().max(1.);
+            ui.vertical(|ui| {
+                ui.set_width(content_width);
+                ui.set_max_width(content_width);
+                // Section list remains visible while content scrolls.
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_cards")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_enabled_ui(!self.waiting, |ui| match self.tab {
+                            SettingsTab::Appearance => self.appearance(ui, &mut cfg),
+                            SettingsTab::Recorder => self.recorder(ui, &mut cfg, snapshot, tx),
+                            SettingsTab::Audio => self.audio(ui, &mut cfg, snapshot, tx),
+                            SettingsTab::Hotkeys => self.hotkey(ui, &mut cfg, snapshot, tx),
+                            SettingsTab::Drive => self.drive(ui, &mut cfg, snapshot, tx),
+                            SettingsTab::System => self.system(ui, &mut cfg, tx),
+                            SettingsTab::Advanced => self.advanced(ui, snapshot, tx),
+                        });
+                    });
             });
+        });
         self.draft = Some(cfg);
     }
 
@@ -355,7 +407,9 @@ impl SettingsView {
             "Native Windows materials and a readable, adaptive interface.",
             |ui| {
                 let appearance = theme::appearance();
-                let status = if appearance.glass {
+                let status = if appearance.medal {
+                    "Medal Dark active"
+                } else if appearance.glass {
                     if appearance.frosted {
                         "Frosted acrylic active"
                     } else {
@@ -378,6 +432,7 @@ impl SettingsView {
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     for (id, name) in [
+                        ("medal", "Medal Dark"),
                         ("liquid", "Liquid Glass"),
                         ("frosted", "Frosted Glass"),
                         ("dark", "Solid Dark"),
@@ -402,17 +457,22 @@ impl SettingsView {
             });
                 ui.separator();
                 ui.label(egui::RichText::new("Accent color").strong());
-                ui.horizontal_wrapped(|ui| {
-                    for (id, name) in [
-                        ("amber", "Amber"),
-                        ("blue", "Ice Blue"),
-                        ("clear", "Clear / silver"),
-                        ("mint", "Mint"),
-                        ("violet", "Violet"),
-                    ] {
-                        ui.selectable_value(&mut cfg.accent_color, id.into(), name);
-                    }
+                ui.add_enabled_ui(cfg.appearance_mode != "medal", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (id, name) in [
+                            ("amber", "Amber"),
+                            ("blue", "Ice Blue"),
+                            ("clear", "Clear / silver"),
+                            ("mint", "Mint"),
+                            ("violet", "Violet"),
+                        ] {
+                            ui.selectable_value(&mut cfg.accent_color, id.into(), name);
+                        }
+                    });
                 });
+                if cfg.appearance_mode == "medal" {
+                    helper(ui, "Medal Dark uses the documented neutral charcoal palette and lime only for appropriate actions/status. Choose Liquid Glass to restore translucent surfaces.");
+                }
             },
         );
         card(
@@ -436,253 +496,253 @@ impl SettingsView {
         snapshot: &Snapshot,
         tx: &Sender<UiCommand>,
     ) {
-        card(
-            ui,
-            "Recorder",
-            "Rolling replay and encoding quality.",
-            |ui| {
-                let capture = if snapshot.paused {
-                    ("Paused", theme::tone(MUTED))
-                } else if snapshot.recording {
-                    ("Recording", theme::tone(LIVE))
-                } else {
-                    ("Not recording", theme::tone(MUTED))
-                };
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(capture.0).strong().color(capture.1));
-                    if ui
-                        .add(theme::secondary(if snapshot.paused {
-                            "Resume buffer"
-                        } else {
-                            "Pause buffer"
-                        }))
-                        .clicked()
-                    {
-                        self.send(tx, UiCommand::TogglePause);
-                    }
-                });
-                ui.separator();
-                ui.label(RichText::new("Clip destination").strong());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(cfg.clips_dir.as_deref().unwrap_or("Default folder"));
-                    if ui.button("Choose folder").clicked() {
-                        self.send(tx, UiCommand::PickClipsDirectory);
-                    }
-                    if cfg.clips_dir.is_some() && ui.button("Reset to default").clicked() {
-                        cfg.clips_dir = None;
-                    }
-                });
-                ui.label(RichText::new("New clips are saved here after applying settings. Existing recordings are never moved or deleted.").small().color(theme::tone(MUTED)));
-                ui.separator();
-                settings_grid(ui, "recorder_values", |ui| {
-                    ui.label("Buffer length");
-                    ui.add(
-                        egui::DragValue::new(&mut cfg.buffer_seconds)
-                            .range(15..=300)
-                            .speed(2.0)
-                            .suffix(" seconds"),
-                    );
-                    ui.end_row();
-
-                    ui.label("Output resolution");
-                    egui::ComboBox::from_id_salt("settings_resolution")
-                        .selected_text(format_resolution(cfg.output_width, cfg.output_height))
-                        .width(control_width(ui))
-                        .show_ui(ui, |ui| {
-                            for (width, height) in [
-                                (None, None),
-                                (Some(1280), Some(720)),
-                                (Some(1600), Some(900)),
-                                (Some(1920), Some(1080)),
-                                (Some(2560), Some(1440)),
-                                (Some(3840), Some(2160)),
-                            ] {
-                                let selected =
-                                    cfg.output_width == width && cfg.output_height == height;
-                                if ui
-                                    .selectable_label(selected, format_resolution(width, height))
-                                    .clicked()
-                                {
-                                    cfg.output_width = width;
-                                    cfg.output_height = height;
-                                }
-                            }
-                        });
-                    ui.end_row();
-                    if let (Some(w), Some(h)) = (&mut cfg.output_width, &mut cfg.output_height) {
-                        ui.label("Width × height");
-                        ui.horizontal_wrapped(|ui| {
-                            ui.add(egui::DragValue::new(w).range(128..=7680).speed(2.0));
-                            ui.label("×");
-                            ui.add(egui::DragValue::new(h).range(128..=4320).speed(2.0));
-                        });
-                        ui.end_row();
-                    }
-
-                    ui.label("Frame rate");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut cfg.fps, 30, "30 FPS");
-                        ui.selectable_value(&mut cfg.fps, 60, "60 FPS");
-                        if !matches!(cfg.fps, 30 | 60) {
-                            ui.label(format!("{} FPS (custom)", cfg.fps));
-                        }
-                    });
-                    ui.end_row();
-                    ui.label("Buffer disk cap");
-                    ui.add(
-                        egui::DragValue::new(&mut cfg.buffer_disk_cap_mib)
-                            .range(256..=32768)
-                            .speed(256.)
-                            .suffix(" MiB"),
-                    );
-                    ui.end_row();
-                    ui.label("Detected game");
-                    ui.horizontal_wrapped(|ui| {
-                        if let Some(hint) = &snapshot.detected_window {
-                            ui.label(&hint.game_title);
-                            if ui.add_enabled(!self.waiting && !self.external_change && self.suggestion_pending.is_none(),
-                                egui::Button::new("Use detected game window")).clicked() {
-                                if tx.send(UiCommand::UseDetectedGameWindow { id: hint.id }).is_ok() {
-                                    self.suggestion_pending = Some((hint.id, Instant::now()));
-                                } else {
-                                    self.notice = Some((false, "Recorder connection unavailable.".into()));
-                                }
-                            }
-                        } else {
-                            helper(ui, "Open a recognized game, then return here while its window is visible.");
-                        }
-                    });
-                    ui.end_row();
-                    ui.label("");
-                    helper(ui, "Select a detected window, then save settings. This does not automatically switch games; GDI window capture requires the game to stay visible and not minimized.");
-                    ui.end_row();
-                    ui.label("Capture source");
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .selectable_label(cfg.capture_window_title.is_none(), "Monitor")
-                            .clicked()
-                        {
-                            self.suggestion_pending = None;
-                            cfg.capture_window_title = None;
-                            cfg.capture_window_exe = None;
-                        }
-                        if ui
-                            .selectable_label(cfg.capture_window_title.is_some(), "Window (manual)")
-                            .clicked()
-                            && cfg.capture_window_title.is_none()
-                        {
-                            self.suggestion_pending = None;
-                            cfg.capture_window_title = Some(String::new());
-                            cfg.capture_window_exe = Some(String::new());
-                            cfg.capture_backend = "gdigrab".into();
-                            cfg.output_index = 0;
-                            cfg.width = None;
-                            cfg.height = None;
-                        }
-                    });
-                    ui.end_row();
-                    if let Some(title) = &mut cfg.capture_window_title {
-                        ui.label("Exact window title");
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(title)
-                                    .hint_text("Game window title")
-                                    .char_limit(256),
-                            )
-                            .changed()
-                        {
-                            self.suggestion_pending = None;
-                        }
-                        ui.end_row();
-                        ui.label("Executable name");
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(
-                                    cfg.capture_window_exe.get_or_insert_with(String::new),
-                                )
-                                .hint_text("game.exe")
-                                .char_limit(128),
-                            )
-                            .changed()
-                        {
-                            self.suggestion_pending = None;
-                        }
-                        ui.end_row();
+        card(ui, "Recorder", "", |ui| {
+            let capture = if snapshot.paused {
+                ("Paused", theme::tone(MUTED))
+            } else if snapshot.recording {
+                ("Recording", theme::warning_text())
+            } else {
+                ("Not recording", theme::tone(MUTED))
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(capture.0).strong().color(capture.1));
+                if ui
+                    .add(theme::secondary(if snapshot.paused {
+                        "Resume buffer"
                     } else {
-                        ui.label("Monitor index");
-                        ui.add(egui::DragValue::new(&mut cfg.output_index).range(0..=31));
-                        ui.end_row();
-                        ui.label("Capture backend");
-                        egui::ComboBox::from_id_salt("capture_backend")
-                            .selected_text(&cfg.capture_backend)
-                            .show_ui(ui, |ui| {
-                                for (id, label) in [
-                                    ("auto", "Automatic"),
-                                    ("ddagrab", "DXGI desktop duplication"),
-                                    ("gdigrab", "GDI compatibility"),
-                                ] {
-                                    ui.selectable_value(
-                                        &mut cfg.capture_backend,
-                                        id.to_owned(),
-                                        label,
-                                    );
-                                }
-                            });
-                        ui.end_row();
-                    }
+                        "Pause buffer"
+                    }))
+                    .clicked()
+                {
+                    self.send(tx, UiCommand::TogglePause);
+                }
+            });
+            ui.separator();
+            ui.label(RichText::new("Clip destination").strong());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(cfg.clips_dir.as_deref().unwrap_or("Default folder"));
+                if ui.button("Choose folder").clicked() {
+                    self.send(tx, UiCommand::PickClipsDirectory);
+                }
+                if cfg.clips_dir.is_some() && ui.button("Reset to default").clicked() {
+                    cfg.clips_dir = None;
+                }
+            });
+            ui.label(RichText::new("New clips are saved here after applying settings. Existing recordings are never moved or deleted.").small().color(theme::tone(MUTED)));
+            ui.separator();
+            settings_grid(ui, "recorder_values", |ui| {
+                ui.label("Buffer length");
+                ui.add(
+                    egui::DragValue::new(&mut cfg.buffer_seconds)
+                        .range(15..=300)
+                        .speed(2.0)
+                        .suffix(" seconds"),
+                );
+                ui.end_row();
 
-                    ui.label("Preferred codec");
-                    egui::ComboBox::from_id_salt("settings_codec")
-                        .selected_text(encoder_label(&cfg.encoder))
-                        .width(control_width(ui))
-                        .show_ui(ui, |ui| {
-                            for id in [
-                                "auto",
-                                "h264_nvenc",
-                                "hevc_nvenc",
-                                "h264_qsv",
-                                "hevc_qsv",
-                                "h264_amf",
-                                "hevc_amf",
-                                "libx264",
-                            ] {
-                                ui.selectable_value(
-                                    &mut cfg.encoder,
-                                    id.to_owned(),
-                                    encoder_label(id),
-                                );
-                            }
-                        });
-                    ui.end_row();
-
-                    ui.label("Video bitrate");
-                    ui.add(
-                        egui::DragValue::new(&mut cfg.bitrate_kbps)
-                            .range(1_000..=100_000)
-                            .speed(250.0)
-                            .suffix(" kbps"),
-                    );
-                    ui.end_row();
-                    ui.label("Quality presets");
-                    ui.horizontal_wrapped(|ui| {
-                        for (value, label) in [
-                            (8000, "Efficient"),
-                            (14000, "Balanced"),
-                            (25000, "High quality"),
+                ui.label("Output resolution");
+                egui::ComboBox::from_id_salt("settings_resolution")
+                    .selected_text(format_resolution(cfg.output_width, cfg.output_height))
+                    .width(control_width(ui))
+                    .show_ui(ui, |ui| {
+                        for (width, height) in [
+                            (None, None),
+                            (Some(1280), Some(720)),
+                            (Some(1600), Some(900)),
+                            (Some(1920), Some(1080)),
+                            (Some(2560), Some(1440)),
+                            (Some(3840), Some(2160)),
                         ] {
+                            let selected = cfg.output_width == width && cfg.output_height == height;
                             if ui
-                                .selectable_label(cfg.bitrate_kbps == value, label)
+                                .selectable_label(selected, format_resolution(width, height))
                                 .clicked()
                             {
-                                cfg.bitrate_kbps = value;
+                                cfg.output_width = width;
+                                cfg.output_height = height;
                             }
                         }
                     });
+                ui.end_row();
+                if let (Some(w), Some(h)) = (&mut cfg.output_width, &mut cfg.output_height) {
+                    ui.label("Width × height");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::DragValue::new(w).range(128..=7680).speed(2.0));
+                        ui.label("×");
+                        ui.add(egui::DragValue::new(h).range(128..=4320).speed(2.0));
+                    });
                     ui.end_row();
+                }
+
+                ui.label("Frame rate");
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut cfg.fps, 30, "30 FPS");
+                    ui.selectable_value(&mut cfg.fps, 60, "60 FPS");
+                    if !matches!(cfg.fps, 30 | 60) {
+                        ui.label(format!("{} FPS (custom)", cfg.fps));
+                    }
                 });
-                helper(ui, "Choose a 15-300 second buffer. H.264 is easiest to share. Changes may restart the buffer. If recording repeatedly stalls, try 720p / 30 FPS.");
-            },
-        );
+                ui.end_row();
+                ui.label("Buffer disk cap");
+                ui.add(
+                    egui::DragValue::new(&mut cfg.buffer_disk_cap_mib)
+                        .range(256..=32768)
+                        .speed(256.)
+                        .suffix(" MiB"),
+                );
+                ui.end_row();
+                ui.label("Detected game");
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(hint) = &snapshot.detected_window {
+                        ui.label(&hint.game_title);
+                        if ui
+                            .add_enabled(
+                                !self.waiting
+                                    && !self.external_change
+                                    && self.suggestion_pending.is_none(),
+                                egui::Button::new("Use detected game window"),
+                            )
+                            .clicked()
+                        {
+                            if tx
+                                .send(UiCommand::UseDetectedGameWindow { id: hint.id })
+                                .is_ok()
+                            {
+                                self.suggestion_pending = Some((hint.id, Instant::now()));
+                            } else {
+                                self.notice =
+                                    Some((false, "Recorder connection unavailable.".into()));
+                            }
+                        }
+                    } else {
+                        helper(
+                            ui,
+                            "Open a recognized game, then return here while its window is visible.",
+                        );
+                    }
+                });
+                ui.end_row();
+                ui.label("");
+                helper(ui, "Select a detected window, then save settings. This does not automatically switch games; GDI window capture requires the game to stay visible and not minimized.");
+                ui.end_row();
+                ui.label("Capture source");
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(cfg.capture_window_title.is_none(), "Monitor")
+                        .clicked()
+                    {
+                        self.suggestion_pending = None;
+                        cfg.capture_window_title = None;
+                        cfg.capture_window_exe = None;
+                    }
+                    if ui
+                        .selectable_label(cfg.capture_window_title.is_some(), "Window (manual)")
+                        .clicked()
+                        && cfg.capture_window_title.is_none()
+                    {
+                        self.suggestion_pending = None;
+                        cfg.capture_window_title = Some(String::new());
+                        cfg.capture_window_exe = Some(String::new());
+                        cfg.capture_backend = "gdigrab".into();
+                        cfg.output_index = 0;
+                        cfg.width = None;
+                        cfg.height = None;
+                    }
+                });
+                ui.end_row();
+                if let Some(title) = &mut cfg.capture_window_title {
+                    ui.label("Exact window title");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(title)
+                                .hint_text("Game window title")
+                                .char_limit(256),
+                        )
+                        .changed()
+                    {
+                        self.suggestion_pending = None;
+                    }
+                    ui.end_row();
+                    ui.label("Executable name");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(
+                                cfg.capture_window_exe.get_or_insert_with(String::new),
+                            )
+                            .hint_text("game.exe")
+                            .char_limit(128),
+                        )
+                        .changed()
+                    {
+                        self.suggestion_pending = None;
+                    }
+                    ui.end_row();
+                } else {
+                    ui.label("Monitor index");
+                    ui.add(egui::DragValue::new(&mut cfg.output_index).range(0..=31));
+                    ui.end_row();
+                    ui.label("Capture backend");
+                    egui::ComboBox::from_id_salt("capture_backend")
+                        .selected_text(&cfg.capture_backend)
+                        .show_ui(ui, |ui| {
+                            for (id, label) in [
+                                ("auto", "Automatic"),
+                                ("ddagrab", "DXGI desktop duplication"),
+                                ("gdigrab", "GDI compatibility"),
+                            ] {
+                                ui.selectable_value(&mut cfg.capture_backend, id.to_owned(), label);
+                            }
+                        });
+                    ui.end_row();
+                }
+
+                ui.label("Preferred codec");
+                egui::ComboBox::from_id_salt("settings_codec")
+                    .selected_text(encoder_label(&cfg.encoder))
+                    .width(control_width(ui))
+                    .show_ui(ui, |ui| {
+                        for id in [
+                            "auto",
+                            "h264_nvenc",
+                            "hevc_nvenc",
+                            "h264_qsv",
+                            "hevc_qsv",
+                            "h264_amf",
+                            "hevc_amf",
+                            "libx264",
+                        ] {
+                            ui.selectable_value(&mut cfg.encoder, id.to_owned(), encoder_label(id));
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Video bitrate");
+                ui.add(
+                    egui::DragValue::new(&mut cfg.bitrate_kbps)
+                        .range(1_000..=100_000)
+                        .speed(250.0)
+                        .suffix(" kbps"),
+                );
+                ui.end_row();
+                ui.label("Quality presets");
+                ui.horizontal_wrapped(|ui| {
+                    for (value, label) in [
+                        (8000, "Efficient"),
+                        (14000, "Balanced"),
+                        (25000, "High quality"),
+                    ] {
+                        if ui
+                            .selectable_label(cfg.bitrate_kbps == value, label)
+                            .clicked()
+                        {
+                            cfg.bitrate_kbps = value;
+                        }
+                    }
+                });
+                ui.end_row();
+            });
+            helper(ui, "Choose a 15-300 second buffer. H.264 is easiest to share. Changes may restart the buffer. If recording repeatedly stalls, try 720p / 30 FPS.");
+        });
     }
 
     fn audio(
@@ -756,65 +816,60 @@ impl SettingsView {
                 });
             },
         );
-        card(
-            ui,
-            "Microphone",
-            "Choose your voice input independently of system playback.",
-            |ui| {
-                if !self.scanned && !self.scan_pending {
+        card(ui, "Microphone", "", |ui| {
+            if !self.scanned && !self.scan_pending {
+                self.scan_pending = self.send(tx, UiCommand::ScanDevices);
+                self.scan_since = self.scan_pending.then(Instant::now);
+                self.scanned = true;
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.scan_pending,
+                        theme::secondary("Refresh audio devices"),
+                    )
+                    .clicked()
+                {
                     self.scan_pending = self.send(tx, UiCommand::ScanDevices);
                     self.scan_since = self.scan_pending.then(Instant::now);
-                    self.scanned = true;
                 }
+                if self.scan_pending {
+                    ui.spinner();
+                    helper(ui, "Scanning DirectShow inputs.");
+                }
+            });
+            settings_grid(ui, "mic_audio", |ui| {
+                ui.label("Microphone input");
+                device(ui, "settings_mic_device", &self.devices, &mut cfg.mic);
+                ui.end_row();
+            });
+            ui.separator();
+            ui.checkbox(&mut cfg.mute_mic, "Mute microphone");
+            ui.add_enabled_ui(!cfg.mute_mic && cfg.mic.is_some(), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(
-                            !self.scan_pending,
-                            theme::secondary("Refresh audio devices"),
-                        )
-                        .clicked()
-                    {
-                        self.scan_pending = self.send(tx, UiCommand::ScanDevices);
-                        self.scan_since = self.scan_pending.then(Instant::now);
-                    }
-                    if self.scan_pending {
-                        ui.spinner();
-                        helper(ui, "Scanning DirectShow inputs.");
-                    }
+                    ui.label("Microphone recording gain");
+                    gain_slider(ui, &mut cfg.mic_volume);
                 });
-                settings_grid(ui, "mic_audio", |ui| {
-                    ui.label("Microphone input");
-                    device(ui, "settings_mic_device", &self.devices, &mut cfg.mic);
-                    ui.end_row();
-                });
-                ui.separator();
-                ui.checkbox(&mut cfg.mute_mic, "Mute microphone");
-                ui.add_enabled_ui(!cfg.mute_mic && cfg.mic.is_some(), |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Microphone recording gain");
-                        gain_slider(ui, &mut cfg.mic_volume);
-                    });
-                });
-                if self.scanned && !self.scan_pending && self.devices.is_empty() {
-                    ui.label(egui::RichText::new("No DirectShow microphone inputs found. Automatic playback capture can remain enabled.").color(theme::tone(AMBER)).small());
-                }
-                if let Some(level) = snapshot.mic_audio_level.filter(|v| v.is_finite()) {
-                    ui.label(
-                        egui::RichText::new("Recent microphone peak (recorded gain)")
-                            .small()
-                            .strong(),
-                    );
-                    ui.add(
-                        egui::ProgressBar::new(level.clamp(0.0, 1.0))
-                            .desired_width(ui.available_width().min(300.0))
-                            .show_percentage(),
-                    );
-                } else {
-                    helper(ui, "Microphone meter unavailable until a selected, unmuted microphone and supported FFmpeg capture are running.");
-                }
-                helper(ui, "These gain controls change saved recordings, not Windows speaker volume. Save settings to apply; audio changes may restart the replay buffer.");
-            },
-        );
+            });
+            if self.scanned && !self.scan_pending && self.devices.is_empty() {
+                ui.label(egui::RichText::new("No DirectShow microphone inputs found. Automatic playback capture can remain enabled.").color(theme::tone(AMBER)).small());
+            }
+            if let Some(level) = snapshot.mic_audio_level.filter(|v| v.is_finite()) {
+                ui.label(
+                    egui::RichText::new("Recent microphone peak (recorded gain)")
+                        .small()
+                        .strong(),
+                );
+                ui.add(
+                    egui::ProgressBar::new(level.clamp(0.0, 1.0))
+                        .desired_width(ui.available_width().min(300.0))
+                        .show_percentage(),
+                );
+            } else {
+                helper(ui, "Microphone meter unavailable until a selected, unmuted microphone and supported FFmpeg capture are running.");
+            }
+            helper(ui, "These gain controls change saved recordings, not Windows speaker volume. Save settings to apply; audio changes may restart the replay buffer.");
+        });
         card(
             ui,
             "Audio tracks",
@@ -1067,43 +1122,38 @@ impl SettingsView {
     }
 
     fn system(&mut self, ui: &mut egui::Ui, cfg: &mut SettingsData, tx: &Sender<UiCommand>) {
-        card(
-            ui,
-            "System",
-            "Windows startup, tray behavior, and troubleshooting.",
-            |ui| {
-                ui.checkbox(
-                    &mut cfg.start_buffer_on_launch,
-                    "Start replay buffer when RustyClip opens",
-                );
-                helper(
-                    ui,
-                    "Applies next launch; check the selected capture and audio sources.",
-                );
-                ui.checkbox(
-                    &mut cfg.start_with_windows,
-                    "Launch tray recorder at Windows sign-in",
-                );
-                ui.checkbox(
-                    &mut cfg.clip_saved_sound,
-                    "Play a sound when a clip is saved",
-                );
-                helper(ui, "A short chime confirms a saved clip (not an upload). System audio capture may include it in a later replay.");
-                ui.checkbox(&mut cfg.close_to_tray, "Close dashboard to tray");
-                helper(
-                    ui,
-                    "The recorder stays in the tray while the dashboard is hidden.",
-                );
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add(theme::secondary("Open clips folder")).clicked() {
-                        self.send(tx, UiCommand::OpenClips);
-                    }
-                    if ui.add(theme::secondary("Open logs")).clicked() {
-                        self.send(tx, UiCommand::OpenLogs);
-                    }
-                });
-            },
-        );
+        card(ui, "System", "", |ui| {
+            ui.checkbox(
+                &mut cfg.start_buffer_on_launch,
+                "Start replay buffer when RustyClip opens",
+            );
+            helper(
+                ui,
+                "Applies next launch; check the selected capture and audio sources.",
+            );
+            ui.checkbox(
+                &mut cfg.start_with_windows,
+                "Launch tray recorder at Windows sign-in",
+            );
+            ui.checkbox(
+                &mut cfg.clip_saved_sound,
+                "Play a sound when a clip is saved",
+            );
+            helper(ui, "A short chime confirms a saved clip (not an upload). System audio capture may include it in a later replay.");
+            ui.checkbox(&mut cfg.close_to_tray, "Close dashboard to tray");
+            helper(
+                ui,
+                "The recorder stays in the tray while the dashboard is hidden.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(theme::secondary("Open clips folder")).clicked() {
+                    self.send(tx, UiCommand::OpenClips);
+                }
+                if ui.add(theme::secondary("Open logs")).clicked() {
+                    self.send(tx, UiCommand::OpenLogs);
+                }
+            });
+        });
         card(
             ui,
             "Updates",
@@ -1244,15 +1294,17 @@ fn abbreviated(text: &str, size: usize) -> String {
 
 fn card(ui: &mut egui::Ui, title: &str, caption: &str, body: impl FnOnce(&mut egui::Ui)) {
     let width = ui.available_width();
-    theme::card().show(ui, |ui| {
-        ui.set_min_width((width - 34.0).max(0.0));
+    theme::flat_card().show(ui, |ui| {
+        ui.set_min_width((width - 22.0).max(0.0));
         ui.label(
             RichText::new(title)
                 .color(theme::tone(TEXT))
                 .size(18.0)
                 .strong(),
         );
-        helper(ui, caption);
+        if !caption.is_empty() {
+            helper(ui, caption);
+        }
         ui.add_space(2.0);
         body(ui);
     });
@@ -1328,7 +1380,7 @@ fn validate(settings: &SettingsData) -> Option<&'static str> {
     }
     if !matches!(
         settings.appearance_mode.as_str(),
-        "liquid" | "frosted" | "dark" | "light"
+        "medal" | "liquid" | "frosted" | "dark" | "light"
     ) || !matches!(
         settings.accent_color.as_str(),
         "clear" | "amber" | "blue" | "mint" | "violet"

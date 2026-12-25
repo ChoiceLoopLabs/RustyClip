@@ -26,7 +26,7 @@ fn json_status(
     destination_ready: bool,
     mut clips: Vec<crate::ui_model::ClipRow>,
 ) -> Snapshot {
-    let items = queue::rows(paths);
+    let items = queue::rows(paths, cfg);
     let mut statuses = std::collections::BTreeMap::new();
     for (id, row) in &items {
         statuses.insert(id.clone(), row);
@@ -109,8 +109,8 @@ fn local_open(paths: &Paths, cfg: &Config, id: &str) -> Result<()> {
     open::that_detached(catalog::local_file(paths, cfg, id)?)
         .context("Windows could not open this MP4")
 }
-fn cloud_open(paths: &Paths, id: &str) -> Result<()> {
-    let m = catalog::load(paths, id);
+fn cloud_open(paths: &Paths, cfg: &Config, id: &str) -> Result<()> {
+    let m = catalog::load_for_action(paths, cfg, id)?;
     let rid = m.drive_file.context("This clip hasn't been uploaded.")?;
     if rid.is_empty()
         || !rid
@@ -122,8 +122,8 @@ fn cloud_open(paths: &Paths, id: &str) -> Result<()> {
     open::that_detached(format!("https://drive.google.com/file/d/{rid}/view"))
         .context("Could not open Drive")
 }
-fn local_copy(b: &Bridge, paths: &Paths, id: &str) -> Result<()> {
-    let link = catalog::load(paths, id)
+fn local_copy(b: &Bridge, paths: &Paths, cfg: &Config, id: &str) -> Result<()> {
+    let link = catalog::load_for_action(paths, cfg, id)?
         .link
         .context("No public share link for this clip.")?;
     if !queue::drive_view_link(&link) {
@@ -564,8 +564,8 @@ pub async fn work(
                         }
                     }
 
-                    UiCommand::OpenClipDrive(id) => cloud_open(&paths, &id),
-                    UiCommand::CopyClipLink(id) => local_copy(&bridge, &paths, &id),
+                    UiCommand::OpenClipDrive(id) => cloud_open(&paths, &current, &id),
+                    UiCommand::CopyClipLink(id) => local_copy(&bridge, &paths, &current, &id),
                     UiCommand::RenameClip { id, title } => {
                         catalog::rename(&paths, &current, &id, &title).map(|_| {
                             dirty = true;
@@ -580,7 +580,7 @@ pub async fn work(
                         } else {
                             catalog::recycle(&paths, &current, &id).map(|_| {
                                 dirty = true;
-                                say(&bridge, "Moved the local MP4 to the Recycle Bin.");
+                                say(&bridge, "Windows completed local file removal.");
                             })
                         }
                     }

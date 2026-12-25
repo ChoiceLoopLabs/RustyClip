@@ -403,7 +403,6 @@ struct Capture {
     last_guard_check: Instant,
     source_window: Option<WindowIdentity>,
     display_size: Option<(u32, u32)>,
-    audio: Vec<String>,
     loopback: Option<AudioBridge>,
     mic_meter: Option<MicMeter>,
     backend: DesktopBackend,
@@ -797,7 +796,6 @@ impl FfmpegRecorder {
             last_guard_check: Instant::now(),
             source_window,
             display_size,
-            audio: audio.to_vec(),
             loopback,
             mic_meter,
             backend,
@@ -807,22 +805,19 @@ impl FfmpegRecorder {
         })
     }
 
-    fn available_audio(&self) -> Vec<String> {
+    fn available_audio(&self) -> Result<Vec<String>> {
         let mut requested = Vec::new();
         if !self.opts.system_audio {
             requested.extend(self.opts.desktop_audio_device.iter());
         }
         requested.extend(self.opts.mic_device.iter());
         if requested.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let listed = match audio_catalog(&self.opts.ffmpeg_path) {
-            Ok(list) => list,
-            Err(error) => {
-                warn!(%error, "could not enumerate DirectShow audio; recording video only");
-                return Vec::new();
-            }
-        };
+        let listed = audio_catalog(&self.opts.ffmpeg_path).map_err(|error| {
+            warn!(%error, "could not enumerate selected DirectShow audio");
+            DirectShowSelectionError
+        })?;
         choose_directshow_audio(&listed, &requested, self.opts.mic_device.as_ref())
     }
 
@@ -869,7 +864,6 @@ impl FfmpegRecorder {
         let Some(reason) = exited.or_else(|| stalled.map(str::to_owned)) else {
             return Ok(true);
         };
-        let audio = capture.audio.clone();
         let backend = capture.backend;
         let diagnostics =
             tail(&capture.dir.path().join("capture.stderr"), 8192).unwrap_or_default();
@@ -890,6 +884,17 @@ impl FfmpegRecorder {
         capture.halt()?;
         self.capture = None;
         if self.wanted {
+            // Revalidate explicit selections before reopening after an interruption.
+            let audio = match self.available_audio() {
+                Ok(selected) => selected,
+                Err(error) => {
+                    warn!(%error, "selected audio unavailable; capture stopped");
+                    self.wanted = false;
+                    self.recovery.exhausted = true;
+                    self.candidates.clear();
+                    return Err(error);
+                }
+            };
             // Optional-meter and explicit device failures still get a retry, but a
             // generic slow video segment is not proof of an audio fault.
             let meter_problem = metered
@@ -901,14 +906,11 @@ impl FfmpegRecorder {
             if (established || meter_problem || explicit_audio_problem)
                 && self.recovery.retry_once(backend, &encoder)
             {
-                let mut retry_audio = audio.as_slice();
                 if meter_problem {
                     self.mic_meter_supported = Some(false);
-                } else if explicit_audio_problem {
-                    retry_audio = &[];
-                    warn!("DirectShow input failed; retrying capture without disconnected DirectShow input");
                 }
-                match self.spawn_capture(backend, retry_audio, &encoder) {
+                // Optional metering may be removed; explicitly selected inputs may not.
+                match self.spawn_capture(backend, &audio, &encoder) {
                     Ok(next) => {
                         self.capture = Some(next);
                         return Ok(true);
@@ -1097,7 +1099,7 @@ impl ClipRecorder for FfmpegRecorder {
         );
         // Preflight exact selected window before the hardware encoder probes.
         resolve_window(&self.opts)?;
-        let audio = self.available_audio();
+        let audio = self.available_audio()?;
         self.candidates = self.discover_candidates();
         for (backend, encoder) in self.candidates.clone() {
             if !self.recovery.available(backend, &encoder) {
@@ -1128,6 +1130,7 @@ impl ClipRecorder for FfmpegRecorder {
         if let Some(capture) = self.capture.as_mut() {
             capture.halt()?;
         }
+        self.capture = None;
         Ok(())
     }
 
@@ -1933,10 +1936,26 @@ struct DshowAudioDevice {
 
 /// List friendly DirectShow audio names. Does not start screen capture or open the microphone.
 pub fn list_audio_devices(ffmpeg_path: &Path) -> Result<Vec<String>> {
-    let mut names: Vec<_> = audio_catalog(ffmpeg_path)?
-        .into_iter()
-        .map(|d| d.display)
-        .collect();
+    let devices = audio_catalog(ffmpeg_path)?;
+    let mut names = Vec::new();
+    for device in &devices {
+        let duplicates = devices
+            .iter()
+            .filter(|d| d.display == device.display)
+            .count();
+        if duplicates == 1 {
+            names.push(device.display.clone());
+        } else if let Some(alias) = &device.alias {
+            if devices
+                .iter()
+                .filter(|d| d.alias.as_ref() == Some(alias))
+                .count()
+                == 1
+            {
+                names.push(alias.clone());
+            }
+        }
+    }
     names.sort_by_key(|name| name.to_lowercase());
     names.dedup();
     Ok(names)
@@ -2008,6 +2027,15 @@ fn parse_audio_catalog(listing: &str) -> Vec<DshowAudioDevice> {
     devices
 }
 
+#[derive(Debug)]
+pub struct DirectShowSelectionError;
+impl std::fmt::Display for DirectShowSelectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Selected audio device is unavailable or ambiguous. Reconnect it or select audio again in Settings.")
+    }
+}
+impl std::error::Error for DirectShowSelectionError {}
+
 /// A DirectShow friendly name and alternate moniker can identify the same
 /// physical capture endpoint. Open it at most once, preserving the original
 /// choice string so mic gain and metering still match the selected mic role.
@@ -2015,16 +2043,16 @@ fn choose_directshow_audio(
     listed: &[DshowAudioDevice],
     requested: &[&String],
     mic: Option<&String>,
-) -> Vec<String> {
+) -> Result<Vec<String>> {
     let mut identities: Vec<(String, String)> = Vec::new();
     for &name in requested {
-        let Some(device) = listed
+        let mut matches = listed
             .iter()
-            .find(|device| &device.display == name || device.alias.as_ref() == Some(name))
-        else {
-            warn!(device = %name, "DirectShow input unavailable; skipping it");
-            continue;
-        };
+            .filter(|device| &device.display == name || device.alias.as_ref() == Some(name));
+        let device = matches.next().ok_or(DirectShowSelectionError)?;
+        if matches.next().is_some() {
+            return Err(DirectShowSelectionError.into());
+        }
         let identity = device.alias.as_ref().unwrap_or(&device.display);
         if let Some((_, previous)) = identities.iter_mut().find(|(key, _)| key == identity) {
             if previous != name {
@@ -2037,7 +2065,7 @@ fn choose_directshow_audio(
             identities.push((identity.clone(), name.clone()));
         }
     }
-    identities.into_iter().map(|(_, name)| name).collect()
+    Ok(identities.into_iter().map(|(_, name)| name).collect())
 }
 
 fn quiet_command(path: &Path) -> Command {
@@ -2377,8 +2405,37 @@ mod tests {
         };
         let playback = device.display.clone();
         let mic = device.alias.clone().unwrap();
-        let selected = choose_directshow_audio(&[device], &[&playback, &mic], Some(&mic));
+        let selected = choose_directshow_audio(&[device], &[&playback, &mic], Some(&mic)).unwrap();
         assert_eq!(selected, vec![mic]);
+    }
+    #[test]
+    fn directshow_explicit_missing_or_ambiguous_never_drops_inputs() {
+        let playback = "Stereo".to_owned();
+        let mic = "Mic".to_owned();
+        let alias = "@mic1".to_owned();
+        let devices = vec![
+            DshowAudioDevice {
+                display: playback.clone(),
+                alias: Some("@stereo".into()),
+            },
+            DshowAudioDevice {
+                display: mic.clone(),
+                alias: Some(alias.clone()),
+            },
+            DshowAudioDevice {
+                display: mic.clone(),
+                alias: Some("@mic2".into()),
+            },
+        ];
+        assert!(choose_directshow_audio(&devices, &[&playback, &mic], Some(&mic)).is_err());
+        assert!(
+            choose_directshow_audio(&devices[..1], &[&playback, &alias], Some(&alias)).is_err()
+        );
+        assert_eq!(
+            choose_directshow_audio(&devices, &[&playback, &alias], Some(&alias)).unwrap(),
+            vec![playback, alias]
+        );
+        assert!(choose_directshow_audio(&[], &[], None).unwrap().is_empty());
     }
     #[test]
     fn malformed_playlist_index_does_not_overflow() {

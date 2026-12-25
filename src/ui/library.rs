@@ -23,7 +23,7 @@ pub(super) const GOLD: Color32 = theme::AMBER;
 pub(super) const RED: Color32 = theme::LIVE;
 pub(super) const GREEN: Color32 = theme::READY;
 const ROW_HEIGHT: f32 = 76.0;
-const GAP: f32 = 12.0;
+const GAP: f32 = 9.0;
 const TEXTURE_LIMIT: usize = 96;
 const PIXEL_LIMIT: u32 = 2048;
 const TEXTURE_BYTE_LIMIT: usize = 32 * 1024 * 1024;
@@ -135,6 +135,28 @@ pub struct LibraryView {
 }
 
 impl LibraryView {
+    /// Shared ordering for the visible library and detail Previous/Next.
+    pub(super) fn filtered_sorted<'a>(&self, snapshot: &'a Snapshot) -> Vec<&'a ClipRow> {
+        let search = self.search.trim().to_lowercase();
+        let mut clips: Vec<_> = snapshot
+            .clips
+            .iter()
+            .filter(|clip| self.filter.accepts(clip))
+            .filter(|clip| matches_game(clip, &self.game_filter))
+            .filter(|clip| {
+                search.is_empty()
+                    || clip.title.to_lowercase().contains(&search)
+                    || clip.folder.to_lowercase().contains(&search)
+                    || game_label(clip).to_lowercase().contains(&search)
+                    || date_label(clip.saved_at, false)
+                        .to_lowercase()
+                        .contains(&search)
+            })
+            .collect();
+        self.sort.arrange(&mut clips);
+        clips
+    }
+
     pub(super) fn set_game_filter(&mut self, key: String) {
         self.game_filter = key;
         self.search.clear();
@@ -152,7 +174,7 @@ impl LibraryView {
         let mut selected = None;
         let mut browse = false;
         egui::ScrollArea::vertical().id_salt("home-content").auto_shrink([false, false]).show(ui, |ui| {
-            theme::section_title(ui, "Home", "Your instant replays, ready whenever you play.");
+            theme::section_title(ui, "Home", "");
             theme::card().show(ui, |ui| {
                 ui.label(RichText::new(if snapshot.paused { "Replay paused" } else if snapshot.recording { "Replay recording" } else { "Waiting for a capture target" }).strong().size(17.).color(theme::tone(INK)));
                 ui.label(RichText::new(&snapshot.status).color(theme::tone(MUTED)));
@@ -206,11 +228,7 @@ impl LibraryView {
         snapshot: &Snapshot,
         tx: &Sender<UiCommand>,
     ) -> Option<String> {
-        theme::section_title(
-            ui,
-            "Games",
-            "Your saved replays, grouped by the game detected at capture time.",
-        );
+        theme::section_title(ui, "Games", "");
         ui.collapsing("Add an unrecognized game", |ui| {
             ui.label("Choose the game's executable so future recordings can be categorized automatically. The custom label applies whenever that executable is active, not only to a particular level or Roblox experience. Removing it never deletes existing clips.");
             ui.horizontal_wrapped(|ui| {
@@ -312,7 +330,6 @@ impl LibraryView {
         self.cache.drain(ui.ctx());
         let now = Instant::now();
         self.requested.retain(|_, retry| *retry > now);
-        let search = self.search.trim().to_lowercase();
         let mut games = std::collections::BTreeMap::new();
         for clip in &snapshot.clips {
             games
@@ -322,141 +339,97 @@ impl LibraryView {
         if !self.game_filter.is_empty() && !games.contains_key(self.game_filter.as_str()) {
             self.game_filter.clear();
         }
-        let mut clips: Vec<_> = snapshot
-            .clips
-            .iter()
-            .filter(|clip| self.filter.accepts(clip))
-            .filter(|clip| matches_game(clip, &self.game_filter))
-            .filter(|clip| {
-                search.is_empty()
-                    || clip.title.to_lowercase().contains(&search)
-                    || clip.folder.to_lowercase().contains(&search)
-                    || game_label(clip).to_lowercase().contains(&search)
-                    || date_label(clip.saved_at, false)
-                        .to_lowercase()
-                        .contains(&search)
-            })
-            .collect();
-        self.sort.arrange(&mut clips);
+        let clips = self.filtered_sorted(snapshot);
 
-        ui.label(
-            RichText::new("CLIP LIBRARY")
-                .small()
-                .strong()
-                .color(theme::tone(GOLD)),
-        );
-        ui.label(
-            RichText::new("Your replays")
-                .size(30.0)
-                .strong()
-                .color(theme::tone(INK)),
-        );
-        ui.add_space(5.0);
-        let compact_height = ui.available_height() < 440.;
-        if !compact_height {
+        ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Find, preview, and share the clips you saved.")
-                    .color(theme::tone(MUTED)),
+                RichText::new("Library")
+                    .size(21.)
+                    .strong()
+                    .color(theme::tone(INK)),
             );
-        }
-        ui.add_space(8.0);
-        ui.add_space(4.0);
-        if !compact_height {
-            ui.horizontal_wrapped(|ui| {
-                let count = snapshot.clips.len();
-                dashboard_chip(ui, format!("{count} saved"), theme::tone(GOLD));
-                let uploading = snapshot
-                    .uploads
-                    .iter()
-                    .filter(|row| matches!(row.status, ClipStatus::Queued | ClipStatus::Uploading))
-                    .count();
-                dashboard_chip(ui, format!("{uploading} in queue"), theme::tone(MUTED));
-                dashboard_chip(
-                    ui,
-                    if snapshot.paused {
-                        "Buffer paused".into()
-                    } else if snapshot.recording {
-                        format!("{}s buffered", snapshot.buffered_seconds)
-                    } else {
-                        "Recorder idle".into()
-                    },
-                    if snapshot.recording && !snapshot.paused {
-                        theme::tone(GREEN)
-                    } else {
-                        theme::tone(MUTED)
-                    },
-                );
+            ui.label(
+                RichText::new(if clips.len() == snapshot.clips.len() {
+                    format!("{} clips", clips.len())
+                } else {
+                    format!("{} of {} clips", clips.len(), snapshot.clips.len())
+                })
+                .small()
+                .color(theme::tone(MUTED)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Open clips folder").clicked() {
+                    send(tx, UiCommand::OpenClips);
+                }
             });
-        }
-        ui.add_space(12.0);
-
-        let mut changed = false;
-        ui.horizontal_wrapped(|ui| {
-            changed |= ui
-                .add_sized(
-                    [ui.available_width().clamp(150.0, 255.0), 30.0],
-                    egui::TextEdit::singleline(&mut self.search)
-                        .char_limit(180)
-                        .hint_text("Search title or folder…"),
-                )
-                .changed();
-            let chosen = games
-                .get(self.game_filter.as_str())
-                .copied()
-                .unwrap_or("All games");
-            egui::ComboBox::from_id_salt("clip-game-filter")
-                .selected_text(chosen)
-                .width(112.0)
-                .show_ui(ui, |ui| {
-                    changed |= ui
-                        .selectable_value(&mut self.game_filter, String::new(), "All games")
-                        .changed();
-                    for (id, name) in &games {
-                        changed |= ui
-                            .selectable_value(&mut self.game_filter, (*id).to_owned(), *name)
-                            .changed();
-                    }
-                });
-            egui::ComboBox::from_id_salt("clip-status-filter")
-                .selected_text(self.filter.label())
-                .width(100.0)
-                .show_ui(ui, |ui| {
-                    for opt in Filter::OPTIONS {
-                        changed |= ui
-                            .selectable_value(&mut self.filter, opt, opt.label())
-                            .changed();
-                    }
-                });
-            egui::ComboBox::from_id_salt("clip-sort")
-                .selected_text(self.sort.label())
-                .width(72.0)
-                .show_ui(ui, |ui| {
-                    for opt in Sort::OPTIONS {
-                        changed |= ui
-                            .selectable_value(&mut self.sort, opt, opt.label())
-                            .changed();
-                    }
-                });
-            changed |= ui.selectable_value(&mut self.list, false, "Grid").changed();
-            changed |= ui.selectable_value(&mut self.list, true, "List").changed();
         });
+        ui.add_space(3.);
+        let mut changed = false;
+        theme::flat_card()
+            .fill(theme::toolbar_color())
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    changed |= ui
+                        .add_sized(
+                            [ui.available_width().clamp(125.0, 210.0), 30.0],
+                            egui::TextEdit::singleline(&mut self.search)
+                                .char_limit(180)
+                                .hint_text("Search clips..."),
+                        )
+                        .changed();
+                    let chosen = games
+                        .get(self.game_filter.as_str())
+                        .copied()
+                        .unwrap_or("All games");
+                    egui::ComboBox::from_id_salt("clip-game-filter")
+                        .selected_text(chosen)
+                        .width(97.0)
+                        .show_ui(ui, |ui| {
+                            changed |= ui
+                                .selectable_value(&mut self.game_filter, String::new(), "All games")
+                                .changed();
+                            for (id, name) in &games {
+                                changed |= ui
+                                    .selectable_value(
+                                        &mut self.game_filter,
+                                        (*id).to_owned(),
+                                        *name,
+                                    )
+                                    .changed();
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("clip-status-filter")
+                        .selected_text(self.filter.label())
+                        .width(94.0)
+                        .show_ui(ui, |ui| {
+                            for opt in Filter::OPTIONS {
+                                changed |= ui
+                                    .selectable_value(&mut self.filter, opt, opt.label())
+                                    .changed();
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("clip-sort")
+                        .selected_text(self.sort.label())
+                        .width(72.0)
+                        .show_ui(ui, |ui| {
+                            for opt in Sort::OPTIONS {
+                                changed |= ui
+                                    .selectable_value(&mut self.sort, opt, opt.label())
+                                    .changed();
+                            }
+                        });
+                    changed |= ui.selectable_value(&mut self.list, false, "Grid").changed();
+                    changed |= ui.selectable_value(&mut self.list, true, "List").changed();
+                });
+            });
         if changed {
             self.layout_epoch = self.layout_epoch.wrapping_add(1);
             ui.ctx().request_repaint();
         }
 
         ui.add_space(8.0);
-        let count = if clips.len() == snapshot.clips.len() {
-            format!(
-                "{} {}",
-                clips.len(),
-                if clips.len() == 1 { "clip" } else { "clips" }
-            )
-        } else {
-            format!("{} of {} clips", clips.len(), snapshot.clips.len())
-        };
-        ui.label(RichText::new(count).color(theme::tone(MUTED)).small());
-        ui.add_space(6.0);
+        ui.add_space(3.0);
 
         if clips.is_empty() {
             empty_state(ui, snapshot.clips.is_empty());
@@ -468,24 +441,44 @@ impl LibraryView {
         let columns = if self.list {
             1
         } else {
-            ((width + GAP) / 250.0).floor().clamp(1.0, 4.0) as usize
+            ((width + GAP) / 214.0).floor().clamp(1.0, 4.0) as usize
         };
         let tile_width = (width - GAP * (columns.saturating_sub(1)) as f32) / columns as f32;
-        let photo_height = ((tile_width - 16.0) * 9.0 / 16.0).clamp(98.0, 194.0);
+        let photo_height = (tile_width * 9.0 / 16.0).max(64.0);
         let row_height = if self.list {
             ROW_HEIGHT
         } else {
-            photo_height + 84.0
+            photo_height + 65.0
         };
 
+        let grouped = matches!(self.sort, Sort::Newest | Sort::Oldest) && !self.list;
+        let rows = library_rows(&clips, columns, grouped);
+        let header_height = if grouped { 20. } else { 0. };
         egui::ScrollArea::vertical()
             .id_salt(("replay-cards", self.layout_epoch))
             .auto_shrink([false, false])
-            .show_rows(ui, row_height, clips.len().div_ceil(columns), |ui, rows| {
-                for row in rows {
+            .show_rows(ui, row_height + header_height, rows.len(), |ui, visible| {
+                for index in visible {
+                    let (range, day) = &rows[index];
+                    if grouped {
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), 13.),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                if let Some(day) = day {
+                                    ui.label(
+                                        RichText::new(day)
+                                            .small()
+                                            .strong()
+                                            .color(theme::tone(MUTED)),
+                                    );
+                                }
+                            },
+                        );
+                    }
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = GAP;
-                        for clip in clips.iter().skip(row * columns).take(columns) {
+                        for clip in &clips[range.clone()] {
                             ui.push_id(&clip.id, |ui| {
                                 if clip.local
                                     && !clip.cloud_staging
@@ -533,7 +526,11 @@ impl LibraryView {
                                         ui.close();
                                     }
                                 });
-                                response.on_hover_text(&clip.title);
+                                response.on_hover_text(format!(
+                                    "{} · {}",
+                                    clip.title,
+                                    status_display(clip).0
+                                ));
                             });
                         }
                     });
@@ -541,6 +538,40 @@ impl LibraryView {
             });
         picked
     }
+}
+
+fn day_label(raw: i64) -> String {
+    let stamp = if raw.unsigned_abs() > 99_999_999_999 {
+        DateTime::<Utc>::from_timestamp_millis(raw)
+    } else {
+        DateTime::<Utc>::from_timestamp(raw, 0)
+    };
+    stamp
+        .map(|x| x.with_timezone(&Local).format("%A, %b %-d, %Y").to_string())
+        .unwrap_or_else(|| "Date unavailable".into())
+}
+/// Keep day boundaries intact; sorting by other properties preserves exact requested order.
+fn library_rows(
+    clips: &[&ClipRow],
+    columns: usize,
+    grouped: bool,
+) -> Vec<(std::ops::Range<usize>, Option<String>)> {
+    let columns = columns.max(1);
+    let mut rows = Vec::new();
+    let mut start = 0;
+    while start < clips.len() {
+        let day = grouped.then(|| day_label(clips[start].saved_at));
+        let mut end = (start + columns).min(clips.len());
+        if let Some(ref d) = day {
+            if let Some(next) = (start + 1..end).find(|i| day_label(clips[*i].saved_at) != *d) {
+                end = next;
+            }
+        }
+        let heading = day.filter(|d| start == 0 || day_label(clips[start - 1].saved_at) != *d);
+        rows.push((start..end, heading));
+        start = end;
+    }
+    rows
 }
 
 fn game_key(clip: &ClipRow) -> &str {
@@ -559,14 +590,6 @@ pub(super) fn game_label(clip: &ClipRow) -> &str {
 }
 fn matches_game(clip: &ClipRow, filter: &str) -> bool {
     filter.is_empty() || game_key(clip) == filter
-}
-fn dashboard_chip(ui: &mut Ui, label: String, color: Color32) {
-    theme::card()
-        .corner_radius(24)
-        .inner_margin(egui::Margin::symmetric(10, 5))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).color(color).size(12.).strong());
-        });
 }
 fn empty_state(ui: &mut Ui, empty: bool) {
     theme::card()
@@ -602,52 +625,73 @@ fn grid_tile(
     width: f32,
     photo_height: f32,
 ) -> Response {
-    let (outer, response) = tile(ui, clip, vec2(width, photo_height + 84.0));
-    let image = Rect::from_min_size(outer.min + vec2(8.0, 8.0), vec2(width - 16.0, photo_height));
+    let (outer, response) = tile(ui, clip, vec2(width, photo_height + 65.));
     let painter = ui.painter_at(outer);
+    let image = Rect::from_min_size(
+        outer.min + vec2(1., 1.),
+        vec2((width - 2.).max(1.), photo_height - 1.),
+    );
     paint_texture(&painter, image, texture.as_ref(), full_uv(), "No preview");
     let duration = duration_label(clip.duration_ms);
-    let chip = Rect::from_min_size(
-        pos2(image.max.x - 56.0, image.max.y - 27.0),
-        vec2(49.0, 20.0),
-    );
-    theme::liquid_pill(&painter, chip, theme::tone(PANEL), 0., false);
+    let badge = Rect::from_min_size(pos2(image.max.x - 48., image.max.y - 20.), vec2(43., 16.));
+    painter.rect_filled(badge, 4, Color32::from_black_alpha(205));
     painter.text(
-        chip.center(),
+        badge.center(),
         Align2::CENTER_CENTER,
         duration,
-        FontId::monospace(11.0),
+        FontId::monospace(10.),
+        Color32::WHITE,
+    );
+    let (status, color) = status_display(clip);
+    painter.text(
+        pos2(outer.min.x + 7., image.max.y + 6.),
+        Align2::LEFT_TOP,
+        fit_label(ui, &clip.title, width - 14., 13.),
+        FontId::proportional(13.),
         theme::tone(INK),
     );
-    let (label, color) = status_display(clip);
-    painter.text(
-        pos2(outer.min.x + 12.0, image.max.y + 10.0),
-        Align2::LEFT_TOP,
-        fit_label(ui, &clip.title, width - 24.0, 15.0),
-        FontId::proportional(15.0),
-        theme::tone(INK),
+    let meta = format!(
+        "{}  ·  {}  ·  {}",
+        game_label(clip),
+        byte_label(clip.bytes),
+        date_label(clip.saved_at, false)
     );
     painter.text(
-        pos2(outer.min.x + 12.0, image.max.y + 34.0),
+        pos2(outer.min.x + 7., image.max.y + 24.),
         Align2::LEFT_TOP,
-        fit_label(
-            ui,
-            &format!(
-                "{} · {}",
-                game_label(clip),
-                date_label(clip.saved_at, false)
-            ),
-            width - 24.0,
-            11.0,
-        ),
-        FontId::proportional(11.0),
+        fit_label(ui, &meta, width - 14., 10.),
+        FontId::proportional(10.),
         theme::tone(MUTED),
     );
+    if let Some(footer) = theme::footer_color() {
+        painter.rect_filled(
+            Rect::from_min_max(
+                pos2(outer.min.x + 1., outer.max.y - 24.),
+                outer.max - vec2(1., 1.),
+            ),
+            egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 5,
+                se: 5,
+            },
+            footer,
+        );
+    }
+    painter.line_segment(
+        [
+            pos2(outer.min.x + 1., outer.max.y - 24.),
+            pos2(outer.max.x - 1., outer.max.y - 24.),
+        ],
+        Stroke::new(0.5_f32, Color32::from_white_alpha(35)),
+    );
     paint_status(
+        ui,
         &painter,
-        pos2(outer.min.x + 12.0, outer.max.y - 15.0),
-        &label,
+        pos2(outer.min.x + 7., outer.max.y - 12.),
+        &status,
         color,
+        width - 18.,
     );
     paint_progress(clip, &painter, outer);
     response
@@ -690,7 +734,14 @@ fn list_tile(ui: &mut Ui, clip: &ClipRow, texture: Option<TextureHandle>, width:
     } else {
         pos2(left, outer.max.y - 12.0)
     };
-    paint_status(&painter, pos, &status, color);
+    paint_status(
+        ui,
+        &painter,
+        pos,
+        &status,
+        color,
+        (outer.max.x - pos.x - 8.).max(1.),
+    );
     paint_progress(clip, &painter, outer);
     response
 }
@@ -698,38 +749,55 @@ fn list_tile(ui: &mut Ui, clip: &ClipRow, texture: Option<TextureHandle>, width:
 fn tile(ui: &mut Ui, clip: &ClipRow, size: egui::Vec2) -> (Rect, Response) {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, clip.title.clone())
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("{} · {}", clip.title, status_display(clip).0),
+        )
     });
     let hover = theme::animated(ui, &response);
     let fill = theme::blend(theme::surface(CARD), theme::surface(ACTIVE), hover);
     let edge = if response.has_focus() {
         theme::tone(GOLD)
     } else {
-        theme::blend(
-            theme::surface(BORDER),
-            Color32::from_white_alpha(120),
-            hover,
-        )
+        if theme::appearance().medal {
+            theme::tone(BORDER)
+        } else {
+            Color32::from_white_alpha((25. + 55. * hover) as u8)
+        }
     };
     ui.painter_at(rect).rect(
         rect,
-        21,
+        6,
         fill,
-        Stroke::new(1.2_f32, edge),
+        Stroke::new(
+            if response.has_focus() {
+                1.2_f32
+            } else {
+                0.5_f32
+            },
+            edge,
+        ),
         StrokeKind::Inside,
     );
-    theme::edge_finish(ui.painter(), rect, 21.);
     (rect, response)
 }
 
-fn paint_status(painter: &egui::Painter, origin: egui::Pos2, label: &str, color: Color32) {
+fn paint_status(
+    ui: &Ui,
+    painter: &egui::Painter,
+    origin: egui::Pos2,
+    label: &str,
+    color: Color32,
+    width: f32,
+) {
     painter.circle_filled(origin + vec2(3.0, 0.0), 3.0, color);
     painter.text(
         origin + vec2(12.0, 0.0),
         Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(11.0),
-        color,
+        fit_label(ui, label, (width - 12.).max(1.), 11.),
+        FontId::proportional(11.),
+        theme::status_text(color),
     );
 }
 
@@ -752,6 +820,9 @@ fn paint_progress(clip: &ClipRow, painter: &egui::Painter, outer: Rect) {
 }
 
 pub(super) fn status_display(clip: &ClipRow) -> (String, Color32) {
+    if clip.metadata_unverified {
+        return ("History unverified".into(), theme::tone(RED));
+    }
     match &clip.status {
         ClipStatus::Local => (
             if clip.cloud_staging {
@@ -1095,6 +1166,30 @@ mod tests {
     }
 
     #[test]
+    fn day_rows_preserve_dates_and_sort_order() {
+        let a = ClipRow {
+            saved_at: 1700000000,
+            ..ClipRow::default()
+        };
+        let b = ClipRow {
+            saved_at: 1700000001,
+            ..ClipRow::default()
+        };
+        let c = ClipRow {
+            saved_at: 1699827200,
+            ..ClipRow::default()
+        };
+        let clips = [&a, &b, &c];
+        let grouped = library_rows(&clips, 4, true);
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].0, 0..2);
+        assert_eq!(grouped[1].0, 2..3);
+        assert!(grouped.iter().all(|(_, d)| d.is_some()));
+        assert_eq!(library_rows(&clips, 4, false), vec![(0..3, None)]);
+        assert_eq!(library_rows(&clips, 1, true).len(), 3);
+    }
+
+    #[test]
     fn library_formats_metadata() {
         assert_eq!(duration_label(29_967), "00:30");
         assert_eq!(position_label(29_967), "00:29");
@@ -1106,6 +1201,56 @@ mod tests {
 #[cfg(test)]
 mod game_filter_tests {
     use super::*;
+    #[test]
+    fn detail_navigation_uses_visible_library_filters_and_order() {
+        let clip = |id: &str, title: &str, game: &str, status, saved_at| ClipRow {
+            id: id.into(),
+            title: title.into(),
+            game_id: game.into(),
+            status,
+            saved_at,
+            ..ClipRow::default()
+        };
+        let snapshot = Snapshot {
+            clips: vec![
+                clip("z", "Replay Z", "roblox", ClipStatus::Local, 40),
+                clip("a", "Replay A", "roblox", ClipStatus::Local, 10),
+                clip(
+                    "other-game",
+                    "Replay B",
+                    "rocket-league",
+                    ClipStatus::Local,
+                    50,
+                ),
+                clip(
+                    "other-status",
+                    "Replay B",
+                    "roblox",
+                    ClipStatus::Uploaded,
+                    60,
+                ),
+                clip("other-search", "Highlight", "roblox", ClipStatus::Local, 70),
+            ],
+            ..Snapshot::default()
+        };
+        let mut view = LibraryView {
+            game_filter: "roblox".into(),
+            filter: Filter::Local,
+            search: "REPLAY".into(),
+            sort: Sort::Name,
+            ..LibraryView::default()
+        };
+        let ids = |view: &LibraryView| {
+            view.filtered_sorted(&snapshot)
+                .iter()
+                .map(|clip| clip.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&view), ["a", "z"]);
+        view.sort = Sort::Newest;
+        assert_eq!(ids(&view), ["z", "a"]);
+    }
+
     #[test]
     fn filter_uses_stable_id_and_supports_archived_clips() {
         let archived = ClipRow::default();

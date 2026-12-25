@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.11.7 - Capture, storage and usability reliability (prerelease)
+
+- Library-first native Rust dashboard with optional Medal Dark charcoal palette, compact navigation, and existing Liquid Glass/Frosted/Solid appearance options; existing appearance preferences remain honored. Improved clip filtering/counts, status contrast, long label truncation, reduced-motion notifications and uncluttered controls.
+- DirectShow explicitly selected microphone/legacy playback devices are no longer silently dropped or widened during retries; missing/ambiguous inputs report an error, and optional metering can fall back without removing the selected input. A failed pause is never treated as proof capture stopped; retry until confirmed.
+- Settings reload/save failures now acknowledge rollback of recorder, shortcut and startup state, report incomplete restoration, and preserve previous settings where possible.
+- Damaged or unreadable clip metadata is preserved instead of overwritten. New upload receipts bind to the exact local source identity. Older unbound or conflicting same-name history is visibly unverified, does not claim backup, and blocks metadata editing/upload/removal while keeping local playback available. Historical cloud-only rows remain readable when not conflicted. No automatic reupload or migration.
+- Pending automatic uploads can be promoted manually for the same verified grant and destination; old cross-grant or changed-destination checkpoints are preserved instead of rerouted. A completed queue item cannot falsely mark a current file Uploaded without its matching receipt.
+- Native file removal attempts the Recycle Bin and leaves Windows permanent-delete warnings enabled. Corrupt preview cache images can regenerate without following redirected or nonregular files.
+- Clip viewer previous/next follows the actual search/filter/sort order. Long game and shortcut labels use explicit ellipses and full tooltips. Search hint now reflects all searchable clip fields.
+- 197 Rust tests passed (188 regular + nine safe opt-ins, zero failures) and six Python release-audit tests passed; eight opt-ins remain untested. Generated replay/trim/audio/ACL/queue fixtures, Intel QSV plus libx264, and 20 consecutive QSV exports passed. Exact optimized binary diagnostic, a 10.000-second synthetic-window H.264 640x360 30 fps replay without audio, native generated media playback, isolated appearance/navigation/history UI and version label were verified. Physical audio endpoints, actual Drive accounts, broad GPU coverage, long uptime, and permanent file removal were not exercised. Previously frozen exports may delay shutdown; rolling segment publication lag has not been separately benchmarked.
+
 ## 0.11.6 - Clear glass local-first beta (pre-release)
 
 - Unified native clear-silver glass styling across the dashboard, clip library and detail views, settings, game groups, uploads, Drive navigation, and notifications. Clear/silver is the default accent for new profiles; previously selected accents remain available.

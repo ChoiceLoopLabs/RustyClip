@@ -314,18 +314,38 @@ fn record_worker(
     }
     let mut wait = Instant::now();
     let mut meter = None;
+    let mut pause_unconfirmed = false;
     let mut export = ClipExportWorker::default();
     loop {
         export.reap_finished();
-        let running = rec.as_mut().is_some_and(ClipRecorder::is_running);
+        if pause_unconfirmed {
+            let stopped = rec.as_mut().is_none_or(|r| r.pause().is_ok());
+            if stopped {
+                pause_unconfirmed = false;
+                if let Ok(mut live) = studio.live.lock() {
+                    live.capture_quiescent = true;
+                }
+                let _ = up.send(Update::Paused(true));
+                status(&up, "Replay buffer paused.");
+            }
+        }
+        let running = pause_unconfirmed || rec.as_mut().is_some_and(ClipRecorder::is_running);
         if !running && wanted && rec.as_ref().is_some_and(FfmpegRecorder::recovery_exhausted) {
             wanted = false;
             let stopped = rec.as_mut().is_none_or(|recorder| recorder.pause().is_ok());
             if let Ok(mut live) = studio.live.lock() {
                 live.capture_quiescent = stopped;
             }
-            let _ = up.send(Update::Paused(true));
-            status(&up, "Recorder paused after repeated interruptions. Lower resolution or frame rate, then Resume.");
+            pause_unconfirmed = !stopped;
+            let _ = up.send(Update::Paused(stopped));
+            status(
+                &up,
+                if stopped {
+                    "Recorder paused after repeated interruptions. Check selected audio and capture settings, then Resume."
+                } else {
+                    "Pause not confirmed. Retrying; capture may still be active."
+                },
+            );
         }
         if !running && wanted && Instant::now() >= wait {
             wait = Instant::now() + Duration::from_secs(8);
@@ -355,11 +375,17 @@ fn record_worker(
                 }
                 Err(e) => {
                     tracing::warn!(error=%e,"recorder could not start");
-                    status(&up, "Recorder unavailable. Retrying. See local log.");
+                    if e.is::<buffer::DirectShowSelectionError>() {
+                        status(&up, "Selected audio device unavailable or ambiguous. Reconnect or reselect it in Settings. Retrying.");
+                    } else {
+                        status(&up, "Recorder unavailable. Retrying. See local log.");
+                    }
                 }
             }
         }
-        let buffer = if wanted && rec.as_mut().is_some_and(ClipRecorder::is_running) {
+        let buffer = if pause_unconfirmed {
+            (0, true) // conservatively indicate possible active capture until confirmed stopped
+        } else if wanted && rec.as_mut().is_some_and(ClipRecorder::is_running) {
             (
                 rec.as_ref()
                     .map(FfmpegRecorder::buffered_seconds)
@@ -391,7 +417,8 @@ fn record_worker(
                         settings.recorder.buffer_seconds
                     ),
                 );
-            } else if buffer.0 < settings.recorder.buffer_seconds
+            } else if !pause_unconfirmed
+                && buffer.0 < settings.recorder.buffer_seconds
                 && meter.is_some_and(|(sec, _)| sec >= settings.recorder.buffer_seconds)
             {
                 status(
@@ -412,7 +439,8 @@ fn record_worker(
         };
         match cmd {
             Record::Toggle(_pending) => {
-                wanted = !wanted;
+                // A second click while stop is unconfirmed retries pause, never resumes.
+                wanted = !wanted && !pause_unconfirmed;
                 // A failed pause is not proof that the capture process stopped.
                 let mut stopped = !wanted;
                 if wanted {
@@ -426,18 +454,29 @@ fn record_worker(
                         Err(e) => {
                             stopped = false;
                             tracing::warn!(error=%e,"pause failed");
-                            status(&up, "Pause error. See local log.")
+                            status(
+                                &up,
+                                "Pause not confirmed. Retrying; capture may still be active.",
+                            )
                         }
                     }
                 }
                 if let Ok(mut live) = studio.live.lock() {
                     live.capture_quiescent = stopped;
                 }
-                let _ = up.send(Update::Paused(!wanted));
+                pause_unconfirmed = !wanted && !stopped;
+                let _ = up.send(Update::Paused(stopped));
             }
             Record::Clip(cfg, pending, game) => {
                 if !wanted {
-                    status(&up, "Buffer is paused. Resume it first.");
+                    status(
+                        &up,
+                        if pause_unconfirmed {
+                            "Pause not confirmed. Wait until capture stops."
+                        } else {
+                            "Buffer is paused. Resume it first."
+                        },
+                    );
                     continue;
                 }
                 status(
@@ -500,7 +539,11 @@ fn record_worker(
                                 if let Some(old) = rec.as_mut() {
                                     let _ = old.start();
                                 }
-                                return Err(e.context("couldn't begin replacement capture"));
+                                return Err(if e.is::<buffer::DirectShowSelectionError>() {
+                                    e
+                                } else {
+                                    e.context("couldn't begin replacement capture")
+                                });
                             }
                         }
                         rec = Some(replacement);
@@ -732,7 +775,9 @@ async fn reload(
     .await;
     if let Err(e) = result {
         if hotkey {
-            let _ = up.send(Update::Hotkey(old.hotkey));
+            if let Err(rollback) = check_hotkey(up, &old.hotkey).await {
+                return Err(anyhow!("Configuration reload failed: {e}; could not restore the previous hotkey: {rollback}. Check the active shortcut and restart RustyClip."));
+            }
         }
         return Err(e);
     }
@@ -1361,21 +1406,56 @@ async fn apply_studio_settings(
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    if result.is_err() {
+    if let Err(original) = result {
+        let mut failures = Vec::new();
+        if changed_recording {
+            if let Err(e) = restore_recording_settings(record, old.clone()).await {
+                failures.push(format!("recorder: {e}"));
+            }
+        }
         if changed_startup {
-            let _ = set_launch_at_login(old.start_with_windows);
+            if let Err(e) = set_launch_at_login(old.start_with_windows) {
+                failures.push(format!("Windows startup: {e}"));
+            }
         }
         if hotkey {
-            let _ = up.send(Update::Hotkey(old.hotkey.clone()));
+            if let Err(e) = check_hotkey(up, &old.hotkey).await {
+                failures.push(format!("hotkey: {e}"));
+            }
         }
-        if changed_recording {
-            let (ret, ack) = oneshot::channel();
-            if record.try_send(Record::Reload(Box::new(old), ret)).is_ok() {
-                let _ = ack.await;
+        if !failures.is_empty() {
+            let details = failures.join("; ");
+            tracing::error!(%details, "settings rollback incomplete");
+            return Err(anyhow!("Settings were not saved: {original}. Could not fully restore the previous live state ({details}). Quit and restart RustyClip before capturing another clip."));
+        }
+        return Err(original.context("Settings were not saved; previous live settings restored"));
+    }
+    Ok(())
+}
+
+/// The recorder acknowledges restoration only after successfully applying the old options.
+/// A full channel is unlikely after Reload's reply, but allow a bounded retry instead of
+/// silently dropping rollback. Never queue a restore after returning a timeout.
+async fn restore_recording_settings(record: &mpsc::SyncSender<Record>, old: Config) -> Result<()> {
+    let (ret, ack) = oneshot::channel();
+    let mut command = Record::Reload(Box::new(old), ret);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match record.try_send(command) {
+            Ok(()) => break,
+            Err(mpsc::TrySendError::Disconnected(_)) => bail!("Recorder stopped"),
+            Err(mpsc::TrySendError::Full(pending)) => {
+                if Instant::now() >= deadline {
+                    bail!("Recorder remained busy during rollback");
+                }
+                command = pending;
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
         }
     }
-    result
+    ack.await
+        .context("Recorder stopped before acknowledging rollback")??;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1414,6 +1494,25 @@ mod architecture_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn rollback_requires_successful_recorder_acknowledgement() -> Result<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            if let Ok(Record::Reload(_, ack)) = rx.recv() {
+                let _ = ack.send(Err(anyhow!("fixture restoration refused")));
+            }
+        });
+        let failure = restore_recording_settings(&tx, Config::default()).await;
+        assert!(failure
+            .unwrap_err()
+            .to_string()
+            .contains("fixture restoration refused"));
+        worker.join().unwrap();
+        assert!(restore_recording_settings(&tx, Config::default())
+            .await
+            .is_err());
+        Ok(())
+    }
     #[test]
     fn log_rotates_at_boundary() -> Result<()> {
         use std::io::Write;

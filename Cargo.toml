@@ -1,6 +1,6 @@
 [package]
 name = "rimfall-clip"
-version = "0.11.6"
+version = "0.11.7"
 edition = "2021"
 publish = false
 description = "RustyClip: Windows hardware-adaptive replay buffer and personal Google Drive clip uploader"

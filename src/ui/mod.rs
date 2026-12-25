@@ -10,10 +10,7 @@ pub mod uploads;
 use crate::ui_ipc;
 use crate::ui_model::{AppEvent, Snapshot, UiCommand};
 use anyhow::{anyhow, Result};
-use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense,
-    Stroke, StrokeKind,
-};
+use eframe::egui::{self, pos2, vec2, Align, Align2, FontId, Layout, RichText, Sense};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::Duration;
@@ -23,9 +20,7 @@ use drive_picker::DrivePicker;
 use library::LibraryView;
 use settings::SettingsView;
 use sidebar::Route;
-use theme::{
-    Icon, AMBER, AMBER_HOVER, BG, CARD, HOVER, LIVE, MUTED, PRIMARY_INK, READY, SIDEBAR, TEXT,
-};
+use theme::{Icon, BG, LIVE, MUTED, READY, SIDEBAR, TEXT};
 use toasts::Toasts;
 use uploads::UploadsView;
 
@@ -104,7 +99,7 @@ impl Shell {
             close_sent: false,
             close_at: None,
             snapshot: Snapshot::default(),
-            route: Route::Home,
+            route: Route::Library,
             selected: None,
             library: LibraryView::default(),
             game_art_cache: library::TextureCache::default(),
@@ -196,21 +191,25 @@ impl Shell {
         }
     }
 
-    fn header(&mut self, ctx: &egui::Context, compact: bool) {
+    fn header(
+        &mut self,
+        ctx: &egui::Context,
+        compact: bool,
+        art: Option<&egui::TextureHandle>,
+        icon: Option<&egui::TextureHandle>,
+    ) {
         egui::TopBottomPanel::top("rimfall-toolbar")
-            .exact_height(75.)
+            .exact_height(45.)
             .frame(
                 egui::Frame::new()
                     .fill(theme::surface(BG))
-                    .inner_margin(egui::Margin::symmetric(21, 12)),
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
             )
             .show(ctx, |ui| {
-                ui.set_min_height(49.);
+                ui.set_min_height(36.);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let full = ui.max_rect();
-                    // A distinct floating, silver capsule rather than a square toolbar.
-                    // Paint before layout; all controls retain their original semantics.
-                    let shell = full.expand2(vec2(9., 3.));
+                    ui.spacing_mut().item_spacing.x = 7.;
+                    let shell = ui.max_rect().expand2(vec2(4., 1.));
                     let pointer_over =
                         ui.input(|i| i.pointer.hover_pos().is_some_and(|p| shell.contains(p)));
                     let hover = if theme::appearance().reduced_motion {
@@ -223,39 +222,126 @@ impl Shell {
                         )
                     };
                     theme::liquid_pill(ui.painter(), shell, theme::surface(SIDEBAR), hover, false);
-                    let (mark, _) = ui.allocate_exact_size(vec2(34., 34.), Sense::hover());
-                    ui.painter()
-                        .circle_filled(mark.center(), 16.8, theme::primary_fill(0.5));
-                    ui.painter().circle_stroke(
-                        mark.center(),
-                        15.8,
-                        Stroke::new(0.9_f32, Color32::from_white_alpha(160)),
-                    );
-                    theme::icon(
-                        ui.painter(),
-                        Icon::Mark,
-                        mark.shrink(5.),
-                        theme::primary_ink(),
-                    );
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("RustyClip")
-                                .size(if compact { 18. } else { 21. })
-                                .strong()
-                                .color(theme::tone(TEXT)),
-                        );
-                        if !compact {
-                            ui.label(
-                                RichText::new("INSTANT REPLAY")
-                                    .size(9.)
-                                    .color(theme::tone(MUTED)),
-                            );
+                    let (mark, _) = ui.allocate_exact_size(vec2(25., 25.), Sense::hover());
+                    theme::icon(ui.painter(), Icon::Mark, mark.shrink(2.), theme::tone(TEXT));
+                    if !compact {
+                        ui.label(RichText::new("RustyClip").size(14.).strong());
+                    }
+                    let ready = self.has_state
+                        && self.online
+                        && !self.snapshot.paused
+                        && self.snapshot.recording
+                        && self.snapshot.buffered_seconds >= self.snapshot.buffer_seconds.max(1);
+                    let game = if !self.has_state || !self.online {
+                        "Recorder offline".into()
+                    } else if self.snapshot.game_id.is_empty() || self.snapshot.game_id == "desktop"
+                    {
+                        if self.snapshot.recording && !self.snapshot.paused {
+                            "Desktop".into()
+                        } else {
+                            "Waiting for game".into()
                         }
-                    });
-
+                    } else {
+                        self.snapshot.game_title.clone()
+                    };
+                    let game_label = compact_label(
+                        &game,
+                        if ctx.content_rect().width() < 1024. {
+                            15
+                        } else {
+                            23
+                        },
+                    );
+                    ui.menu_button(game_label, |ui| {
+                        ui.set_width(288.);
+                        ui.set_max_width(288.);
+                        ui.label(RichText::new("Recording").strong().size(15.));
+                        state_chip(ui, &self.snapshot, self.online, self.has_state);
+                        sidebar::now_playing(ui, &self.snapshot, art, icon, false, false, &self.tx);
+                        let pause_label = if self.snapshot.paused {
+                            "Resume replay buffer"
+                        } else {
+                            "Pause replay buffer"
+                        };
+                        if ui
+                            .add_enabled(
+                                self.online && self.has_state,
+                                egui::Button::new(pause_label),
+                            )
+                            .clicked()
+                        {
+                            self.action(UiCommand::TogglePause);
+                            ui.close();
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{} / {}s buffered",
+                                self.snapshot.buffered_seconds, self.snapshot.buffer_seconds
+                            ))
+                            .small(),
+                        );
+                        if ui.button("Recording settings").clicked() {
+                            self.settings.open_recorder();
+                            self.route = Route::Settings;
+                            ui.close();
+                        }
+                        if sidebar::audio_capture(ui, &self.snapshot, false) {
+                            self.settings.open_audio();
+                            self.route = Route::Settings;
+                            ui.close();
+                        }
+                    })
+                    .response
+                    .on_hover_text(game);
+                    let key = &self.snapshot.hotkey;
+                    let short_key = compact_label(key, if compact { 11 } else { 15 });
+                    let duration = self.snapshot.buffer_seconds;
+                    let label = if key.is_empty() {
+                        format!("Clip {duration}s")
+                    } else {
+                        format!("{short_key}  |  Clip {duration}s")
+                    };
+                    let clip_hint = if key.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (shortcut: {key})")
+                    };
+                    if ui
+                        .add_enabled(ready, egui::Button::new(label).small())
+                        .on_disabled_hover_text(format!(
+                            "Wait for the replay buffer to fill{clip_hint}"
+                        ))
+                        .on_hover_text(format!("Save the current replay now{clip_hint}"))
+                        .clicked()
+                        && ready
+                    {
+                        self.action(UiCommand::Clip);
+                    }
+                    if !compact {
+                        if ctx.content_rect().width() >= 960.
+                            && (!self.online
+                                || !self.has_state
+                                || self.snapshot.paused
+                                || !self.snapshot.recording)
+                        {
+                            state_chip(ui, &self.snapshot, self.online, self.has_state);
+                        }
+                        let settings = &self.snapshot.settings;
+                        let quality = settings.output_height.map_or_else(
+                            || format!("Native • {} FPS", settings.fps),
+                            |h| format!("{h}p {} FPS", settings.fps),
+                        );
+                        if ui
+                            .small_button(quality)
+                            .on_hover_text("Recording quality")
+                            .clicked()
+                        {
+                            self.settings.open_recorder();
+                            self.route = Route::Settings;
+                        }
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.menu_button("Actions", |ui| {
-                            // Recorder controls are available on demand, not in the header.
                             state_chip(ui, &self.snapshot, self.online, self.has_state);
                             let pause_label = if self.snapshot.paused {
                                 "Resume replay buffer"
@@ -290,14 +376,13 @@ impl Shell {
                                 ui.close();
                             }
                         });
-                        let ready = self.has_state
-                            && self.online
-                            && !self.snapshot.paused
-                            && self.snapshot.recording
-                            && self.snapshot.buffered_seconds
-                                >= self.snapshot.buffer_seconds.max(1);
-                        if compact && clip_button(ui, ready, "").clicked() && ready {
-                            self.action(UiCommand::Clip);
+                        if ui
+                            .small_button("Audio")
+                            .on_hover_text("Audio and microphone settings")
+                            .clicked()
+                        {
+                            self.settings.open_audio();
+                            self.route = Route::Settings;
                         }
                     });
                 });
@@ -330,6 +415,7 @@ impl eframe::App for Shell {
             settings.appearance_mode == "light"
         };
         let frosted = settings.appearance_mode == "frosted";
+        let medal = settings.appearance_mode == "medal" && !light;
         let wanted = !light
             && !settings.performance_mode
             && matches!(settings.appearance_mode.as_str(), "liquid" | "frosted");
@@ -342,6 +428,7 @@ impl eframe::App for Shell {
             ctx,
             theme::Appearance {
                 glass: self.native_glass,
+                medal,
                 frosted,
                 light,
                 accent: theme::Accent::from_id(&settings.accent_color),
@@ -374,7 +461,6 @@ impl eframe::App for Shell {
             return;
         }
         let compact = ctx.content_rect().width() < 810.;
-        self.header(ctx, compact);
         self.game_art_cache.drain(ctx);
         let art = self
             .game_art_cache
@@ -382,42 +468,27 @@ impl eframe::App for Shell {
         let icon = self
             .game_art_cache
             .get(self.snapshot.game_icon.as_deref(), ctx);
-        if sidebar::show(
-            ctx,
-            &mut self.route,
-            &self.snapshot.drive_name,
-            self.snapshot.drive_connected,
-            compact,
-            self.has_state
-                && self.online
-                && !self.snapshot.paused
-                && self.snapshot.recording
-                && self.snapshot.buffered_seconds >= self.snapshot.buffer_seconds.max(1),
-            self.snapshot.hotkey.trim(),
-            &self.tx,
-            &self.snapshot,
-            art.as_ref(),
-            icon.as_ref(),
-        ) {
-            self.settings.open_audio();
+        self.header(ctx, compact, art.as_ref(), icon.as_ref());
+        if sidebar::show(ctx, &mut self.route) {
+            self.selected = None;
         }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(theme::surface(BG))
-                    .inner_margin(egui::Margin::symmetric(if compact { 14 } else { 22 }, 18)),
+                    .inner_margin(egui::Margin::symmetric(10, 8)),
             )
             .show(ctx, |ui| {
                 if !self.online {
                     ui.colored_label(
-                        theme::tone(LIVE),
+                        theme::warning_text(),
                         "Recorder disconnected. This window will close; reopen RustyClip from the tray.",
                     );
                     ui.label("No clip or settings operations are available on this connection.");
                     return;
                 }
                 if let Some(error) = &self.snapshot.state_error {
-                    ui.colored_label(theme::tone(LIVE), error);
+                    ui.colored_label(theme::warning_text(), error);
                     return;
                 }
                 if self.snapshot.catalog_truncated {
@@ -448,7 +519,15 @@ impl eframe::App for Shell {
                     }
                     Route::Library => {
                         if let Some(id) = self.selected.clone() {
-                            if let Some(clip) = self.snapshot.clips.iter().find(|r| r.id == id) {
+                            let ordered = self.library.filtered_sorted(&self.snapshot);
+                            if let Some(index) = ordered.iter().position(|c| c.id == id) {
+                                ui.horizontal(|ui| {
+                                    if ui.add_enabled(index>0, egui::Button::new("‹ Previous")).clicked() { self.selected=Some(ordered[index-1].id.clone()); self.viewer=ClipViewer::default(); }
+                                    ui.label(RichText::new(format!("{} / {}",index+1,ordered.len())).small().color(theme::tone(MUTED)));
+                                    if ui.add_enabled(index+1<ordered.len(), egui::Button::new("Next ›")).clicked() { self.selected=Some(ordered[index+1].id.clone()); self.viewer=ClipViewer::default(); }
+                                });
+                            }
+                            if let Some(clip) = self.snapshot.clips.iter().find(|r| Some(&r.id)==self.selected.as_ref()) {
                                 if !self.viewer.show(
                                     ui,
                                     clip,
@@ -493,6 +572,21 @@ impl eframe::App for Shell {
             180
         }));
     }
+}
+
+/// Show that a header label is abbreviated; its tooltip retains the full text.
+fn compact_label(label: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if label.chars().count() <= max_chars {
+        return label.to_owned();
+    }
+    label
+        .chars()
+        .take(max_chars - 1)
+        .chain(['\u{2026}'])
+        .collect()
 }
 
 // Remove stale live indicators without editing persisted settings or recorded clips.
@@ -551,92 +645,20 @@ fn state_chip(ui: &mut egui::Ui, snap: &Snapshot, online: bool, has_state: bool)
     );
 }
 
-fn clip_button(ui: &mut egui::Ui, ready: bool, shortcut: &str) -> egui::Response {
-    let size = vec2(
-        (if shortcut.is_empty() {
-            108.0_f32
-        } else {
-            185.0_f32
-        })
-        .min(ui.available_width().max(108.0)),
-        39.,
-    );
-    let (r, res) = ui.allocate_exact_size(
-        size,
-        if ready {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ready, "Clip Now"));
-    let p = ui.painter();
-    let hover = theme::animated(ui, &res);
-    let fill = if !ready {
-        theme::surface(CARD)
-    } else {
-        theme::primary_fill(hover)
-    };
-    let ink = if ready {
-        theme::primary_ink()
-    } else {
-        theme::tone(MUTED)
-    };
-    theme::liquid_pill(p, r, fill, hover, res.has_focus());
-    if res.has_focus() {
-        p.rect_stroke(
-            r.shrink(4.),
-            CornerRadius::same(18),
-            Stroke::new(1.2_f32, ink),
-            StrokeKind::Inside,
-        );
-    }
-    theme::icon(
-        p,
-        Icon::Mark,
-        Rect::from_center_size(pos2(r.left() + 17., r.center().y), vec2(16., 16.)),
-        ink,
-    );
-    p.text(
-        pos2(r.left() + 30., r.center().y),
-        Align2::LEFT_CENTER,
-        "Clip Now",
-        FontId::proportional(14.),
-        ink,
-    );
-    if !shortcut.is_empty() && r.width() >= 167. {
-        let keybox = Rect::from_min_max(
-            pos2(r.right() - 71., r.top() + 7.),
-            pos2(r.right() - 7., r.bottom() - 7.),
-        );
-        p.rect_filled(
-            keybox,
-            CornerRadius::same(16),
-            if ready {
-                Color32::from_black_alpha(20)
-            } else {
-                theme::surface(HOVER)
-            },
-        );
-        let key: String = shortcut.chars().take(11).collect();
-        p.text(
-            keybox.center(),
-            Align2::CENTER_CENTER,
-            key,
-            FontId::proportional(10.5),
-            ink,
-        );
-    }
-    if ready {
-        res.on_hover_text("Save the current rolling replay.")
-    } else {
-        res.on_hover_text("Resume the recorder and let the replay buffer fill first.")
-    }
-}
-
 #[cfg(test)]
 mod connection_tests {
     use super::*;
+
+    #[test]
+    fn compact_header_labels_mark_abbreviation() {
+        assert_eq!(compact_label("F11", 11), "F11");
+        assert_eq!(
+            compact_label("Ctrl+Shift+Alt+F12", 11),
+            "Ctrl+Shift\u{2026}"
+        );
+        assert_eq!(compact_label("A\u{e9}B", 2), "A\u{2026}");
+        assert_eq!(compact_label("Long", 0), "");
+    }
 
     #[test]
     fn disconnect_clears_live_indicators_without_resetting_settings() {

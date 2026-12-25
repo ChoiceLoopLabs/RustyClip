@@ -1,7 +1,7 @@
 //! Clip detail view. The timeline shows cached real video frames; playback uses the Windows player.
 use super::library::{
     byte_label, date_label, duration_label, full_uv, game_label, paint_texture, position_label,
-    send, status_display, TextureCache, ACTIVE, BORDER, GOLD, INK, MUTED, PANEL, RED,
+    send, status_display, TextureCache, ACTIVE, BORDER, GOLD, INK, MUTED, PANEL,
 };
 use super::theme;
 use crate::ui_model::{ClipRow, ClipStatus, UiCommand};
@@ -44,6 +44,7 @@ impl ClipViewer {
         if self.preview_requested_at.is_none()
             && clip.local
             && !clip.cloud_staging
+            && !clip.metadata_unverified
             && clip.contact_sheet.is_none()
         {
             self.request_preview(clip, tx);
@@ -55,7 +56,12 @@ impl ClipViewer {
             }
             ui.add_space(6.0);
             let (label, color) = status_display(clip);
-            ui.label(RichText::new(label).color(color).small().strong());
+            ui.label(
+                RichText::new(label)
+                    .color(theme::status_text(color))
+                    .small()
+                    .strong(),
+            );
         });
         if self.dialog.is_none() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
             back = true;
@@ -65,10 +71,7 @@ impl ClipViewer {
             self.dialog = None;
             return false;
         }
-        // Keep clip commands visible above the scrolling preview, including on small displays.
-        ui.add_space(8.0);
-        self.actions(ui, clip, drive_ready, tx);
-        ui.add_space(12.0);
+        ui.add_space(4.0);
 
         let thumb = self.cache.get(clip.thumbnail.as_deref(), ui.ctx());
         let sheet = self.cache.get(clip.contact_sheet.as_deref(), ui.ctx());
@@ -77,15 +80,9 @@ impl ClipViewer {
             .auto_shrink([false, false]);
         scroll.show(ui, |ui| {
             ui.label(
-                RichText::new("CLIP DETAILS")
-                    .color(theme::tone(GOLD))
-                    .small()
-                    .strong(),
-            );
-            ui.label(
                 RichText::new(&clip.title)
                     .color(theme::tone(INK))
-                    .size(28.0)
+                    .size(22.0)
                     .strong(),
             );
             ui.add_space(5.0);
@@ -103,16 +100,22 @@ impl ClipViewer {
                 ))
                 .color(theme::tone(MUTED)),
             );
-            ui.add_space(14.0);
+            ui.add_space(7.0);
+            if clip.metadata_unverified {
+                ui.label(RichText::new("Metadata or Drive history is unverified. Local playback is available, but editing, uploading and deletion are blocked to keep both copies. Check the original file and use a unique local filename before uploading.").color(theme::warning_text()));
+                ui.add_space(7.0);
+            }
             let width = ui.available_width();
-            if width >= 820.0 {
+            if width >= 740.0 {
                 ui.horizontal_top(|ui| {
-                    let facts = 248.0;
+                    let facts = (width * 0.30).clamp(222.0, 340.0);
                     let media = (width - facts - 28.0).max(0.0);
                     ui.vertical(|ui| {
                         ui.set_width(media);
                         ui.set_max_width(media);
                         self.preview(ui, clip, tx, thumb.as_ref(), sheet.as_ref());
+                        ui.add_space(7.);
+                        self.actions(ui, clip, drive_ready, tx);
                     });
                     ui.add_space(13.0);
                     ui.vertical(|ui| {
@@ -123,12 +126,17 @@ impl ClipViewer {
                 });
             } else {
                 self.preview(ui, clip, tx, thumb.as_ref(), sheet.as_ref());
-                ui.add_space(14.0);
+                ui.add_space(7.);
+                self.actions(ui, clip, drive_ready, tx);
+                ui.add_space(10.0);
                 metadata(ui, clip);
             }
             ui.add_space(12.0);
         });
 
+        if clip.metadata_unverified {
+            self.dialog = None;
+        }
         if let Some(dialog) = self.dialog.take() {
             self.dialog = draw_dialog(ui.ctx(), clip, tx, dialog);
         }
@@ -157,7 +165,8 @@ impl ClipViewer {
     ) {
         let playable = clip.local || clip.drive_link.is_some();
         let width = ui.available_width().max(1.0);
-        let height = (width * 9.0 / 16.0).clamp(170.0, 445.0);
+        let height_cap = (ui.ctx().content_rect().height() - 440.).clamp(170., 445.);
+        let height = (width * 9.0 / 16.0).clamp(170.0, height_cap);
         let (preview, response) = ui.allocate_exact_size(
             vec2(width, height),
             if playable {
@@ -261,7 +270,7 @@ impl ClipViewer {
                     .small()
                     .color(theme::tone(MUTED)),
                 );
-                if ui.small_button("Refresh preview").clicked() {
+                if !clip.metadata_unverified && ui.small_button("Refresh preview").clicked() {
                     self.request_preview(clip, tx);
                 }
             });
@@ -341,9 +350,9 @@ impl ClipViewer {
                         egui::Button::new(
                             RichText::new("Play clip")
                                 .strong()
-                                .color(theme::tone(PANEL)),
+                                .color(theme::primary_ink()),
                         )
-                        .fill(theme::tone(GOLD)),
+                        .fill(theme::primary_fill(0.4)),
                     )
                     .clicked()
             {
@@ -355,6 +364,9 @@ impl ClipViewer {
                 }
                 if ui.button("Open file location").clicked() {
                     send(tx, UiCommand::OpenClipLocation(clip.id.clone()));
+                }
+                if clip.metadata_unverified {
+                    return;
                 }
                 if ui
                     .button("Export MP4")
@@ -379,7 +391,7 @@ impl ClipViewer {
                 if ui.button("Open in Drive").clicked() {
                     send(tx, UiCommand::OpenClipDrive(clip.id.clone()));
                 }
-                if ui.button("Copy link").clicked() {
+                if ui.add(theme::cta_button("Copy link")).clicked() {
                     send(tx, UiCommand::CopyClipLink(clip.id.clone()));
                 }
             }
@@ -406,7 +418,9 @@ impl ClipViewer {
             if clip.local {
                 let response = ui.add_enabled(
                     can_remove_local(clip),
-                    egui::Button::new(RichText::new("Delete local copy").color(theme::tone(RED))),
+                    egui::Button::new(
+                        RichText::new("Delete local copy").color(theme::warning_text()),
+                    ),
                 );
                 if response.clicked() {
                     self.dialog = Some(Dialog::Delete);
@@ -420,8 +434,9 @@ impl ClipViewer {
 }
 
 fn metadata(ui: &mut Ui, clip: &ClipRow) {
-    theme::card()
-        .corner_radius(22)
+    theme::flat_card()
+        .fill(theme::detail_surface())
+        .corner_radius(8)
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -525,14 +540,12 @@ fn metadata(ui: &mut Ui, clip: &ClipRow) {
                 },
             );
             let (label, color) = status_display(clip);
-            ui.label(RichText::new(label).color(color).small().strong());
-            if clip.drive_link.is_some() {
-                ui.label(
-                    RichText::new("A Drive link is available.")
-                        .small()
-                        .color(theme::tone(MUTED)),
-                );
-            }
+            ui.label(
+                RichText::new(label)
+                    .color(theme::status_text(color))
+                    .small()
+                    .strong(),
+            );
         });
 }
 
@@ -543,7 +556,9 @@ fn field(ui: &mut Ui, name: &str, value: &str) {
 }
 
 fn can_remove_local(clip: &ClipRow) -> bool {
-    clip.local && matches!(&clip.status, ClipStatus::Local | ClipStatus::Uploaded)
+    clip.local
+        && !clip.metadata_unverified
+        && matches!(&clip.status, ClipStatus::Local | ClipStatus::Uploaded)
 }
 
 fn draw_dialog(
@@ -571,7 +586,7 @@ fn draw_dialog(
                     if ui.button("Cancel").clicked() { done = true; }
                     let action = ui.add_enabled(
                         valid,
-                        egui::Button::new(RichText::new("Save title").strong().color(theme::tone(PANEL))).fill(theme::tone(GOLD)),
+                        egui::Button::new(RichText::new("Save title").strong().color(theme::tone(PANEL))).fill(theme::primary_fill(0.4)),
                     );
                     if action.clicked() || (valid && edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                         send(tx, UiCommand::RenameClip { id: clip.id.clone(), title: new_title.into() });
@@ -620,12 +635,13 @@ fn draw_dialog(
                     "This removes the file from this PC. The library has no confirmed share link for this clip."
                 };
                 ui.label(RichText::new(hint).color(theme::tone(MUTED)));
+                ui.label(RichText::new("Windows will attempt the Recycle Bin; cancel any permanent-delete warning unless you intend to permanently remove the file.").small().color(theme::tone(MUTED)));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() { done = true; }
                     let delete = ui.add_enabled(
                         can_remove_local(clip),
-                        egui::Button::new(RichText::new("Delete local copy").strong().color(theme::tone(RED))).fill(theme::tone(ACTIVE)),
+                        egui::Button::new(RichText::new("Delete local copy").strong().color(theme::warning_text())).fill(theme::tone(ACTIVE)),
                     );
                     if delete.clicked() {
                         send(tx, UiCommand::DeleteClip(clip.id.clone()));
@@ -692,6 +708,10 @@ mod tests {
             clip.status = status;
             assert!(can_remove_local(&clip));
         }
+        clip.metadata_unverified = true;
+        assert!(!can_remove_local(&clip));
+        assert_eq!(status_display(&clip).0, "History unverified");
+        clip.metadata_unverified = false;
         clip.local = false;
         assert!(!can_remove_local(&clip));
     }

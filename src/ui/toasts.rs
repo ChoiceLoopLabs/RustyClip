@@ -8,11 +8,40 @@ struct Toast {
     until: Instant,
     kind: Kind,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Info,
     Success,
     Warning,
+}
+fn classify_toast(text: &str) -> Kind {
+    let lower = text.to_ascii_lowercase();
+    if [
+        "couldn't",
+        "failed",
+        "error",
+        "not saved",
+        "denied",
+        "unavailable",
+        "disconnected",
+        "not connected",
+        "could not",
+        "connection closed",
+        "lost connection",
+        "not copied",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
+    {
+        Kind::Warning
+    } else if ["saved", "copied", "connected", "done"]
+        .iter()
+        .any(|w| lower.contains(w))
+    {
+        Kind::Success
+    } else {
+        Kind::Info
+    }
 }
 #[derive(Default)]
 pub struct Toasts {
@@ -36,27 +65,7 @@ impl Toasts {
                 return;
             }
         }
-        let lower = t.to_ascii_lowercase();
-        let kind = if [
-            "couldn't",
-            "failed",
-            "error",
-            "not saved",
-            "denied",
-            "unavailable",
-        ]
-        .iter()
-        .any(|w| lower.contains(w))
-        {
-            Kind::Warning
-        } else if ["saved", "copied", "connected", "done"]
-            .iter()
-            .any(|w| lower.contains(w))
-        {
-            Kind::Success
-        } else {
-            Kind::Info
-        };
+        let kind = classify_toast(&t);
         self.items.push_back(Toast {
             text: t,
             until: n + Duration::from_secs(5),
@@ -86,11 +95,15 @@ impl Toasts {
                         Kind::Info => (theme::tone(AMBER), Icon::Mark),
                     };
                     let seconds = item.until.saturating_duration_since(now).as_secs_f32();
-                    let opacity = (seconds / 0.22).clamp(0., 1.);
+                    let opacity = if theme::appearance().reduced_motion {
+                        1.
+                    } else {
+                        (seconds / 0.22).clamp(0., 1.)
+                    };
                     ui.scope(|ui| {
                         ui.multiply_opacity(opacity);
                         theme::card()
-                            .corner_radius(24)
+                            .corner_radius(if theme::appearance().medal { 8 } else { 24 })
                             .inner_margin(Margin::symmetric(10, 9))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -141,10 +154,24 @@ impl Toasts {
         if let Some(i) = close {
             self.items.remove(i);
         }
-        let near_expiry = self
-            .items
-            .iter()
-            .any(|x| x.until.saturating_duration_since(now) < Duration::from_millis(250));
+        let near_expiry = !theme::appearance().reduced_motion
+            && self
+                .items
+                .iter()
+                .any(|x| x.until.saturating_duration_since(now) < Duration::from_millis(250));
         ctx.request_repaint_after(Duration::from_millis(if near_expiry { 18 } else { 130 }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn negative_connection_is_never_success() {
+        assert_eq!(classify_toast("Recorder disconnected"), Kind::Warning);
+        assert_eq!(classify_toast("Drive not connected"), Kind::Warning);
+        assert_eq!(classify_toast("Clip not saved"), Kind::Warning);
+        assert_eq!(classify_toast("Drive connected"), Kind::Success);
+        assert_eq!(classify_toast("Clip saved"), Kind::Success);
     }
 }

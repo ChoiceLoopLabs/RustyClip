@@ -46,7 +46,9 @@ impl UploadsView {
                 }
             });
         });
-        ui.label(RichText::new("Clips are saved locally before anything is uploaded.").weak());
+        ui.label(
+            RichText::new("Uploads start from a local clip; unverified files are retained.").weak(),
+        );
         ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
             for (filter, label) in [
@@ -213,7 +215,7 @@ fn status_label(ui: &Ui, status: &ClipStatus) -> (&'static str, Color32) {
                 Color32::from_gray(225)
             },
         ),
-        ClipStatus::Failed => ("Failed", ui.visuals().error_fg_color),
+        ClipStatus::Failed => ("Upload failed", theme::warning_text()),
     }
 }
 

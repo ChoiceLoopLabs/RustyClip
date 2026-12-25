@@ -34,7 +34,55 @@ pub struct ClipMeta {
     pub drive_file: Option<String>,
     pub folder: String,
     pub uploaded: bool,
+    /// A remote receipt must refer to the current local source, not a reused filename.
+    pub upload_source: Option<UploadSource>,
     pub hidden: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadSource {
+    path_sha256: String,
+    volume_serial: u32,
+    file_index: u64,
+    bytes: u64,
+    modified_ns: u128,
+    created_ns: u128,
+}
+fn upload_source(path: &Path) -> Result<UploadSource> {
+    use sha2::{Digest, Sha256};
+    use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    normal_local_file(path)?;
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    anyhow::ensure!(
+        unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) } != 0,
+        "The original clip identity could not be verified."
+    );
+    anyhow::ensure!(info.dwFileAttributes & 0x400 == 0, "Clip is redirected.");
+    let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    let canonical = path.canonicalize()?;
+    let mut hasher = Sha256::new();
+    for unit in canonical.as_os_str().encode_wide() {
+        hasher.update(unit.to_le_bytes());
+    }
+    Ok(UploadSource {
+        path_sha256: format!("{:x}", hasher.finalize()),
+        volume_serial: info.dwVolumeSerialNumber,
+        file_index,
+        bytes: meta.len(),
+        modified_ns: meta.modified()?.duration_since(UNIX_EPOCH)?.as_nanos(),
+        created_ns: meta.created()?.duration_since(UNIX_EPOCH)?.as_nanos(),
+    })
+}
+fn check_upload_source(meta: &ClipMeta, path: &Path) -> Result<()> {
+    if meta.uploaded || meta.drive_file.is_some() || meta.link.is_some() {
+        anyhow::ensure!(meta.upload_source.as_ref() == Some(&upload_source(path)?),
+            "An older Drive record has the same clip name but is not bound to this local file. Keep both; use a unique local filename before uploading or deleting.");
+    }
+    Ok(())
 }
 fn id_ok(id: &str) -> bool {
     if id.len() > 235
@@ -137,22 +185,48 @@ fn meta_path(paths: &Paths, id: &str) -> Result<PathBuf> {
     Ok(paths.local.join("catalog").join(format!("{id}.json")))
 }
 const MAX_METADATA_BYTES: u64 = 64 * 1024;
-fn read_metadata(path: &Path) -> Option<ClipMeta> {
-    // Catalog files are app-created sidecars, not trusted input. Bound both the
-    // allocation and reads (the file can change after the initial stat).
-    if normal_local_file(path).ok()?.len() > MAX_METADATA_BYTES {
-        return None;
-    }
+fn read_metadata_strict(path: &Path) -> Result<Option<ClipMeta>> {
+    // Missing metadata is a new record. Damaged, unreadable or redirected metadata
+    // is not a blank record and must never be overwritten by a partial update.
+    let info = match normal_local_file(path) {
+        Ok(info) => info,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            bail!("The clip metadata is unreadable or not a normal file; it was kept unchanged.")
+        }
+    };
+    anyhow::ensure!(
+        info.len() <= MAX_METADATA_BYTES,
+        "The clip metadata is too large; it was kept unchanged."
+    );
     let mut bytes = Vec::new();
-    fs::File::open(path)
-        .ok()?
+    fs::File::open(path)?
         .take(MAX_METADATA_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_METADATA_BYTES {
-        return None;
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_METADATA_BYTES,
+        "The clip metadata is too large; it was kept unchanged."
+    );
+    let meta = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow!("The clip metadata is damaged; it was kept unchanged."))?;
+    Ok(Some(meta))
+}
+fn read_metadata(path: &Path) -> Option<ClipMeta> {
+    read_metadata_strict(path).ok().flatten()
+}
+pub fn load_strict(paths: &Paths, id: &str) -> Result<ClipMeta> {
+    Ok(read_metadata_strict(&meta_path(paths, id)?)?.unwrap_or_default())
+}
+pub fn load_for_local(paths: &Paths, path: &Path, id: &str) -> Result<ClipMeta> {
+    let meta = load_strict(paths, id)?;
+    check_upload_source(&meta, path)?;
+    Ok(meta)
+}
+pub fn load_for_action(paths: &Paths, cfg: &Config, id: &str) -> Result<ClipMeta> {
+    match local_file(paths, cfg, id) {
+        Ok(path) => load_for_local(paths, &path, id),
+        Err(_) => load_strict(paths, id),
     }
-    serde_json::from_slice(&bytes).ok()
 }
 pub fn load(paths: &Paths, id: &str) -> ClipMeta {
     meta_path(paths, id)
@@ -163,14 +237,50 @@ pub fn load(paths: &Paths, id: &str) -> ClipMeta {
 // All metadata writes occur in the tray process, across the uploader, thumbnail
 // worker and dashboard commands. Serialize the entire read/modify/write transaction.
 static META_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-pub fn update(paths: &Paths, id: &str, set: impl FnOnce(&mut ClipMeta)) -> Result<()> {
+fn update_checked(
+    paths: &Paths,
+    id: &str,
+    set: impl FnOnce(&mut ClipMeta) -> Result<()>,
+) -> Result<()> {
     let _guard = META_WRITE
         .lock()
         .map_err(|_| anyhow!("Clip metadata lock poisoned"))?;
     let path = meta_path(paths, id)?;
-    let mut m = load(paths, id);
-    set(&mut m);
+    let mut m = read_metadata_strict(&path)?.unwrap_or_default();
+    set(&mut m)?;
     atomic_write(&path, &serde_json::to_vec(&m)?)
+}
+pub fn update(paths: &Paths, id: &str, set: impl FnOnce(&mut ClipMeta)) -> Result<()> {
+    update_checked(paths, id, |m| {
+        set(m);
+        Ok(())
+    })
+}
+pub fn update_for_local(
+    paths: &Paths,
+    id: &str,
+    source: &Path,
+    set: impl FnOnce(&mut ClipMeta),
+) -> Result<()> {
+    update_checked(paths, id, |m| {
+        check_upload_source(m, source)?;
+        set(m);
+        Ok(())
+    })
+}
+pub fn mark_uploaded(
+    paths: &Paths,
+    id: &str,
+    source: &Path,
+    set: impl FnOnce(&mut ClipMeta),
+) -> Result<()> {
+    update_checked(paths, id, |m| {
+        check_upload_source(m, source)?;
+        let identity = upload_source(source)?;
+        set(m);
+        m.upload_source = Some(identity);
+        Ok(())
+    })
 }
 pub fn record_game(
     paths: &Paths,
@@ -240,7 +350,16 @@ pub fn index(paths: &Paths, cfg: &Config) -> Vec<ClipRow> {
     }
     let mut rows = Vec::new();
     for (id, (local, time, size, staged)) in names {
-        let m = load(paths, &id);
+        // Preserve the historical sidecar, but do not present its receipt or cached
+        // imagery as belonging to a different file which reused the basename.
+        let (m, conflict) = if local {
+            match local_file(paths, cfg, &id).and_then(|path| load_for_local(paths, &path, &id)) {
+                Ok(m) => (m, false),
+                Err(_) => (ClipMeta::default(), true),
+            }
+        } else {
+            (load(paths, &id), false)
+        };
         if m.hidden || (!local && !m.uploaded) {
             continue;
         }
@@ -274,6 +393,7 @@ pub fn index(paths: &Paths, cfg: &Config) -> Vec<ClipRow> {
             folder: m.folder,
             local,
             cloud_staging: staged,
+            metadata_unverified: conflict,
             drive_link: m.link,
             status: if m.uploaded {
                 ClipStatus::Uploaded
@@ -283,11 +403,11 @@ pub fn index(paths: &Paths, cfg: &Config) -> Vec<ClipRow> {
             ..ClipRow::default()
         };
         let p = cache(paths, &id, "thumb");
-        if !staged && p.is_file() {
+        if !conflict && !staged && p.is_file() {
             row.thumbnail = Some(p);
         }
         let p = cache(paths, &id, "strip");
-        if !staged && p.is_file() {
+        if !conflict && !staged && p.is_file() {
             row.contact_sheet = Some(p);
         }
         rows.push(row);
@@ -395,7 +515,7 @@ struct ProbeFormat {
 pub async fn inspect(paths: &Paths, cfg: &Config, id: &str) -> Result<ClipMeta> {
     let path = local_file(paths, cfg, id)?;
     let meta = path.metadata()?;
-    let mut m = load(&paths, &id);
+    let mut m = load_for_local(paths, &path, id)?;
     if m.duration_ms == 0 || m.bytes != meta.len() || m.audio_tracks.is_none() {
         let probe: Probe = serde_json::from_slice(
             &cmd(
@@ -433,7 +553,7 @@ pub async fn inspect(paths: &Paths, cfg: &Config, id: &str) -> Result<ClipMeta> 
             .and_then(|(a, b)| Some(a.parse::<f32>().ok()? / b.parse::<f32>().ok()?))
             .filter(|n| n.is_finite() && *n > 0.0)
             .unwrap_or_default();
-        update(&paths, &id, |m| {
+        update_for_local(paths, id, &path, |m| {
             m.bytes = meta.len();
             if m.saved_at == 0 {
                 m.saved_at = stamp(&meta);
@@ -445,9 +565,40 @@ pub async fn inspect(paths: &Paths, cfg: &Config, id: &str) -> Result<ClipMeta> 
             m.codec = v.codec_name.unwrap_or_default();
             m.fps = fps;
         })?;
-        m = load(&paths, &id);
+        m = load_for_local(paths, &path, id)?;
     }
     Ok(m)
+}
+fn cached_jpeg_valid(path: &Path) -> bool {
+    const MAX_BYTES: u64 = 5 * 1024 * 1024;
+    let Ok(meta) = normal_local_file(path) else {
+        return false;
+    };
+    if meta.len() == 0 || meta.len() > MAX_BYTES {
+        return false;
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file.take(MAX_BYTES + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_BYTES {
+        return false;
+    }
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(24 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().is_ok()
+}
+fn cache_needs_render(path: &Path) -> Result<bool> {
+    match normal_local_file(path) {
+        Ok(_) => Ok(!cached_jpeg_valid(path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(_) => bail!("Preview cache is not a normal local file."),
+    }
 }
 pub async fn prepare(paths: Paths, cfg: Config, id: String, sheet: bool) -> Result<()> {
     let path = local_file(&paths, &cfg, &id)?;
@@ -457,11 +608,11 @@ pub async fn prepare(paths: Paths, cfg: Config, id: String, sheet: bool) -> Resu
         return Ok(());
     }
     let thumb = cache(&paths, &id, "thumb");
-    if !thumb.is_file() {
+    if cache_needs_render(&thumb)? {
         render(&cfg, &path, &thumb, false, m.duration_ms).await?;
     }
     let strip = cache(&paths, &id, "strip");
-    if sheet && !strip.is_file() {
+    if sheet && cache_needs_render(&strip)? {
         render(&cfg, &path, &strip, true, m.duration_ms).await?;
     }
     Ok(())
@@ -505,14 +656,15 @@ async fn render(cfg: &Config, src: &Path, dst: &Path, strip: bool, duration_ms: 
     let out = tokio::time::timeout(std::time::Duration::from_secs(30), c.output())
         .await
         .context("Thumbnail timed out")??;
-    if !out.status.success() || tmp.path().metadata()?.len() == 0 {
+    if !out.status.success() || !cached_jpeg_valid(tmp.path()) {
         bail!("Thumbnail could not be decoded.")
     }
     tmp.persist(dst).map_err(|e| e.error)?;
     Ok(())
 }
 pub fn rename(paths: &Paths, cfg: &Config, id: &str, title: &str) -> Result<()> {
-    if local_file(paths, cfg, id).is_err() && !load(paths, id).uploaded {
+    let local = local_file(paths, cfg, id).ok();
+    if local.is_none() && !load_strict(paths, id)?.uploaded {
         bail!("Clip not found.")
     }
     let t: String = title
@@ -524,15 +676,19 @@ pub fn rename(paths: &Paths, cfg: &Config, id: &str, title: &str) -> Result<()> 
     if t.is_empty() {
         bail!("Enter a clip title.")
     }
-    update(paths, id, |m| m.title = Some(t))
+    if let Some(path) = local {
+        update_for_local(paths, id, &path, |m| m.title = Some(t))
+    } else {
+        update(paths, id, |m| m.title = Some(t))
+    }
 }
 pub fn recycle(paths: &Paths, cfg: &Config, id: &str) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{
-        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
-        SHFILEOPSTRUCTW,
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW,
     };
     let local = local_file(paths, cfg, id)?;
+    load_for_local(paths, &local, id)?;
     let encoded = local
         .as_os_str()
         .encode_wide()
@@ -541,12 +697,12 @@ pub fn recycle(paths: &Paths, cfg: &Config, id: &str) -> Result<()> {
     let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
     op.wFunc = FO_DELETE;
     op.pFrom = encoded.as_ptr();
-    op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16;
+    // If Windows cannot recycle the file, do not suppress its permanent-delete warning.
+    // Never use NOCONFIRMATION, NOERRORUI or SILENT here.
+    op.fFlags = (FOF_ALLOWUNDO | FOF_WANTNUKEWARNING) as u16;
     let r = unsafe { SHFileOperationW(&mut op) };
     if r != 0 || op.fAnyOperationsAborted != 0 {
-        return Err(anyhow!(
-            "Windows did not move this clip to the Recycle Bin."
-        ));
+        return Err(anyhow!("Windows did not complete the file removal."));
     }
     Ok(())
 }
@@ -554,6 +710,120 @@ pub fn recycle(paths: &Paths, cfg: &Config, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_jpeg_cache_can_be_regenerated_without_following_directories() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let p = t.path().join("preview.jpg");
+        assert!(cache_needs_render(&p)?);
+        fs::write(&p, b"corrupt image")?;
+        assert!(cache_needs_render(&p)?);
+        image::RgbImage::new(16, 16).save(&p)?;
+        assert!(!cache_needs_render(&p)?);
+        let dir = t.path().join("directory.jpg");
+        fs::create_dir(dir.clone())?;
+        assert!(cache_needs_render(&dir).is_err());
+        Ok(())
+    }
+    #[test]
+    fn damaged_sidecar_is_not_overwritten() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().to_path_buf(),
+        };
+        let sidecar = meta_path(&paths, "fixture.mp4")?;
+        fs::create_dir(sidecar.parent().unwrap())?;
+        let broken = b"{damaged metadata";
+        fs::write(&sidecar, broken)?;
+        assert!(update(&paths, "fixture.mp4", |m| m.title = Some("new".into())).is_err());
+        assert_eq!(fs::read(&sidecar)?, broken);
+        Ok(())
+    }
+    #[test]
+    fn local_reused_basename_never_inherits_upload_receipt() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().to_path_buf(),
+        };
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        fs::create_dir(&a)?;
+        fs::create_dir(&b)?;
+        let id = "same.mp4";
+        let source = a.join(id);
+        let other = b.join(id);
+        fs::write(&source, b"original recording")?;
+        fs::write(&other, b"different recording")?;
+        mark_uploaded(&paths, id, &source, |m| {
+            m.uploaded = true;
+            m.drive_file = Some("original-id".into());
+            m.link = Some("https://drive.google.com/file/d/original-id/view".into());
+        })?;
+        let sidecar = meta_path(&paths, id)?;
+        let old = fs::read(&sidecar)?;
+        let mut cfg = Config::default();
+        cfg.clips_dir = Some(a.clone());
+        assert_eq!(index(&paths, &cfg)[0].status, ClipStatus::Uploaded);
+        cfg.clips_dir = Some(b.clone());
+        let rows = index(&paths, &cfg);
+        assert_eq!(rows[0].status, ClipStatus::Local);
+        assert!(rows[0].drive_link.is_none());
+        assert!(load_for_action(&paths, &cfg, id).is_err());
+        assert!(rename(&paths, &cfg, id, "other title").is_err());
+        assert!(mark_uploaded(&paths, id, &other, |_| {}).is_err());
+        assert_eq!(fs::read(&sidecar)?, old);
+        // A replaced file in its original directory must not inherit the receipt either.
+        fs::write(&source, b"replacement content, different size")?;
+        cfg.clips_dir = Some(a);
+        assert_eq!(index(&paths, &cfg)[0].status, ClipStatus::Local);
+        assert_eq!(fs::read(&sidecar)?, old);
+        // Historical cloud-only record is still accessible when no conflicting local file exists.
+        cfg.clips_dir = Some(temp.path().join("empty"));
+        fs::create_dir(cfg.clips_dir.as_ref().unwrap())?;
+        let rows = index(&paths, &cfg);
+        assert_eq!(rows[0].status, ClipStatus::Uploaded);
+        assert!(!rows[0].local);
+        assert_eq!(
+            rows[0].drive_link.as_deref(),
+            Some("https://drive.google.com/file/d/original-id/view")
+        );
+        Ok(())
+    }
+    #[test]
+    fn legacy_unbound_receipt_does_not_authorize_local_copy() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().to_path_buf(),
+        };
+        let id = "legacy.mp4";
+        let source = temp.path().join(id);
+        fs::write(&source, b"local clip")?;
+        update(&paths, id, |m| {
+            m.uploaded = true;
+            m.drive_file = Some("legacy-id".into());
+        })?;
+        let mut cfg = Config::default();
+        cfg.clips_dir = Some(temp.path().to_path_buf());
+        let rows = index(&paths, &cfg);
+        assert_eq!(rows[0].status, ClipStatus::Local);
+        assert!(rows[0].metadata_unverified);
+        assert!(load_for_action(&paths, &cfg, id).is_err());
+        let empty = temp.path().join("empty");
+        fs::create_dir(&empty)?;
+        cfg.clips_dir = Some(empty);
+        let historical = index(&paths, &cfg);
+        assert_eq!(historical.len(), 1);
+        assert_eq!(historical[0].status, ClipStatus::Uploaded);
+        assert!(!historical[0].local);
+        assert!(!historical[0].metadata_unverified);
+        assert_eq!(
+            load_for_action(&paths, &cfg, id)?.drive_file.as_deref(),
+            Some("legacy-id")
+        );
+        Ok(())
+    }
     #[test]
     fn clip_ids_reject_windows_device_aliases_and_invalid_characters() {
         for id in [

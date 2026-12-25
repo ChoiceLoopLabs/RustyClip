@@ -52,6 +52,9 @@ pub struct ClipRow {
     /// Temporary private staging retained until a Drive-only clip is verified.
     #[serde(default)]
     pub cloud_staging: bool,
+    /// Existing metadata could not be tied to a local file; never advertise cloud backup.
+    #[serde(default)]
+    pub metadata_unverified: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -149,7 +152,7 @@ impl Default for SettingsData {
             clip_saved_sound: true,
             start_with_windows: false,
             close_to_tray: true,
-            appearance_mode: "liquid".into(),
+            appearance_mode: "medal".into(),
             accent_color: "clear".into(),
             animations_enabled: true,
             performance_mode: false,

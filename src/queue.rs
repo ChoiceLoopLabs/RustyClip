@@ -357,17 +357,19 @@ fn enqueue_inner(paths: &Paths, cfg: &Config, path: PathBuf, manual: bool) -> Re
     let _guard = QUEUE_LOCK
         .lock()
         .map_err(|_| anyhow!("Upload queue lock unavailable"))?;
-    if all_jobs(paths)
-        .iter()
-        .any(|j| same_local_clip(&j.path, &path))
-    {
-        return Ok(false);
-    }
-    if path
+    validate_local_clip(paths, cfg, &path)?;
+    let id = path
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|id| catalog::load(paths, id).uploaded)
-    {
+        .context("Invalid clip filename")?;
+    // Never inherit a remote receipt from a different same-basename file.
+    if catalog::load_for_local(paths, &path, id)?.uploaded {
+        return Ok(false);
+    }
+    let existing = all_jobs(paths)
+        .into_iter()
+        .find(|j| same_local_clip(&j.path, &path));
+    if existing.is_some() && !manual {
         return Ok(false);
     }
     let (creds, drive) = client(cfg, paths)?;
@@ -377,7 +379,24 @@ fn enqueue_inner(paths: &Paths, cfg: &Config, path: PathBuf, manual: bool) -> Re
     // Even if this config snapshot predates an account switch or route clear,
     // a destination may only be used with the grant that originally verified it.
     let folder = cfg.drive.destination_for_session(owner_session)?;
-    validate_local_clip(paths, cfg, &path)?;
+    if let Some(mut job) = existing {
+        if job.complete {
+            return Ok(false);
+        }
+        if ACTIVE
+            .lock()
+            .map_err(|_| anyhow!("Upload claim unavailable"))?
+            .as_ref()
+            .is_some_and(|a| a.0 == job.id)
+        {
+            return Ok(false);
+        }
+        if promote_manual(&mut job, &creds.profile, owner_session, &folder)? {
+            save(paths, &job)?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
     let month = cfg
         .drive
         .organize_by_date
@@ -450,6 +469,25 @@ fn all_jobs(paths: &Paths) -> Vec<Job> {
             (path == path_for(paths, job.id)).then_some(job)
         })
         .collect()
+}
+fn promote_manual(job: &mut Job, profile: &str, session: Uuid, destination: &str) -> Result<bool> {
+    anyhow::ensure!(job.owner_profile == profile && job.owner_session == Some(session),
+        "This clip has an unfinished upload from a different sign-in. Its original checkpoint was kept; use a distinct filename to queue a separate copy after verifying the destination.");
+    anyhow::ensure!(job.folder == destination,
+        "This clip has an unfinished upload to a previous folder. Its original checkpoint was kept; use a distinct filename to queue a separate copy after verifying the destination.");
+    if job.complete {
+        return Ok(false);
+    }
+    if let Some(stamp) = &job.original_stamp {
+        verify_clip_stamp(&job.path, stamp)?;
+    }
+    if job.manual && job.issue.is_none() && job.failures == 0 && !job.privacy_blocked {
+        return Ok(false);
+    }
+    job.manual = true;
+    job.issue = None;
+    job.next_attempt = 0;
+    Ok(true)
 }
 fn eligible(job: &Job, profile: &str, session: Uuid, auto: bool, now: i64) -> bool {
     job.owner_profile == profile
@@ -535,7 +573,17 @@ fn grant_problem(job: &Job, current: Option<&(String, Uuid)>) -> Option<GrantPro
         _ => None,
     }
 }
-pub fn rows(paths: &Paths) -> Vec<(String, crate::ui_model::UploadRow)> {
+fn completed_job_receipt_matches(job: &Job, meta: &catalog::ClipMeta) -> bool {
+    meta.uploaded
+        && meta.drive_file == job.state.file_id
+        && meta
+            .link
+            .as_deref()
+            .zip(job.state.file_id.as_deref())
+            .is_some_and(|(link, id)| drive_link_matches(link, id))
+}
+
+pub fn rows(paths: &Paths, cfg: &Config) -> Vec<(String, crate::ui_model::UploadRow)> {
     use crate::ui_model::{ClipStatus, UploadRow};
     let active = ACTIVE.lock().ok().and_then(|a| *a);
     let mut out = Vec::new();
@@ -599,13 +647,37 @@ pub fn rows(paths: &Paths) -> Vec<(String, crate::ui_model::UploadRow)> {
                 "Destination sharing is public or could not be verified; clip kept local".into()
             }
             ClipStatus::Failed => format!("Attempt {} failed; scheduled to retry", j.failures),
+            _ if !j.manual && !cfg.drive.auto_upload => {
+                "Paused: automatic uploads are off; queue manually to resume".to_owned()
+            }
             _ => "Waiting to upload".to_owned(),
         };
         let title = catalog::load(paths, name)
             .title
             .unwrap_or_else(|| name.trim_end_matches(".mp4").to_owned());
+        // Keep old jobs visible in Uploads, but never let a basename-only job
+        // status override a different file currently displayed in the Library.
+        let local = catalog::local_file(paths, cfg, name).ok();
+        let matches_current = if let Some(ref source) = local {
+            same_local_clip(&j.path, source)
+                && j.original_stamp
+                    .as_ref()
+                    .is_some_and(|stamp| verify_clip_stamp(source, stamp).is_ok())
+                && catalog::load_for_local(paths, source, name)
+                    .ok()
+                    .is_some_and(|meta| !j.complete || completed_job_receipt_matches(&j, &meta))
+        } else {
+            j.complete
+                && catalog::load_strict(paths, name)
+                    .ok()
+                    .is_some_and(|m| completed_job_receipt_matches(&j, &m))
+        };
         out.push((
-            name.to_owned(),
+            if matches_current {
+                name.to_owned()
+            } else {
+                String::new()
+            },
             UploadRow {
                 id: j.id.to_string(),
                 title,
@@ -648,12 +720,10 @@ pub fn retry(paths: &Paths, id: &str) -> Result<()> {
             && j.owner_profile == creds.profile,
         "Upload belongs to a different or legacy Google sign-in; clip remains local."
     );
-    if let Some(stamp) = &j.original_stamp {
-        verify_clip_stamp(&j.path, stamp)?;
-    }
-    j.issue = None;
-    j.next_attempt = 0;
-    j.manual = true;
+    let session = j.owner_session.unwrap();
+    let folder = cfg.drive.destination_for_session(session)?;
+    // A user retry may not silently reroute an old checkpoint to a new folder.
+    let _ = promote_manual(&mut j, &creds.profile, session, &folder)?;
     save(paths, &j)
 }
 pub fn clear_completed(paths: &Paths) -> Result<()> {
@@ -674,9 +744,11 @@ pub fn clear_completed(paths: &Paths) -> Result<()> {
     Ok(())
 }
 pub fn retry_for_clip(paths: &Paths, id: &str) -> Result<bool> {
+    let cfg = paths.load()?;
+    let local = catalog::local_file(paths, &cfg, id)?;
     let Some(job) = all_jobs(paths).into_iter().find(|job| {
         !job.complete
-            && job.path.file_name().and_then(|n| n.to_str()) == Some(id)
+            && same_local_clip(&job.path, &local)
             && (job.issue.is_some() || job.failures > 0 || job.privacy_blocked)
     }) else {
         return Ok(false);
@@ -838,6 +910,12 @@ async fn process(
         return Ok(());
     }
     validate_local_clip(paths, &cfg.borrow().clone(), &job.path)?;
+    let clip_id = job
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("invalid clip filename")?;
+    catalog::load_for_local(paths, &job.path, clip_id)?;
     if let Some(expected) = &job.cloud_only_sha256 {
         let stamp = job
             .original_stamp
@@ -941,7 +1019,7 @@ async fn process(
         return Err(anyhow!("Drive returned an unexpected view URL"));
     }
     atomic_write(&paths.local.join("last-link.txt"), link.as_bytes())?;
-    catalog::update(paths, id, |m| {
+    catalog::mark_uploaded(paths, id, &job.path, |m| {
         m.uploaded = true;
         m.link = Some(link.clone());
         m.drive_file = Some(file_id.clone());
@@ -1143,6 +1221,22 @@ pub async fn work(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn complete_job_without_matching_receipt_cannot_claim_uploaded() {
+        let mut job = fake_job(PathBuf::from("fixture.mp4"));
+        job.complete = true;
+        job.state.file_id = Some("fixture-id".into());
+        let mut meta = catalog::ClipMeta::default();
+        assert!(!completed_job_receipt_matches(&job, &meta));
+        meta.uploaded = true;
+        meta.drive_file = Some("fixture-id".into());
+        assert!(!completed_job_receipt_matches(&job, &meta));
+        meta.link = Some("https://drive.google.com/file/d/other-id/view".into());
+        assert!(!completed_job_receipt_matches(&job, &meta));
+        meta.link = Some("https://drive.google.com/file/d/fixture-id/view".into());
+        assert!(completed_job_receipt_matches(&job, &meta));
+    }
+
     fn fake_job(path: PathBuf) -> Job {
         Job {
             id: Uuid::new_v4(),
@@ -1264,6 +1358,25 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn manual_promotion_respects_original_grant_and_destination() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("fixture.mp4");
+        fs::write(&path, b"fixture")?;
+        let mut job = fake_job(path.clone());
+        job.original_stamp = Some(clip_stamp(&path)?);
+        job.manual = false;
+        let profile = job.owner_profile.clone();
+        let folder = job.folder.clone();
+        let session = job.owner_session.unwrap();
+        assert!(!eligible(&job, &profile, session, false, 1));
+        assert!(promote_manual(&mut job, &profile, Uuid::new_v4(), &folder).is_err());
+        assert!(promote_manual(&mut job, &profile, session, "other-folder").is_err());
+        assert!(!job.manual);
+        assert!(promote_manual(&mut job, &profile, session, &folder)?);
+        assert!(eligible(&job, &profile, session, false, 1));
+        Ok(())
+    }
     #[test]
     fn retry_state_changes_are_revalidated_before_claim() -> Result<()> {
         let temp = tempfile::tempdir()?;

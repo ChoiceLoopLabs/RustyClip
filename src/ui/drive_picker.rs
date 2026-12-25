@@ -117,15 +117,10 @@ impl CloudControls {
                     theme::MUTED
                 },
             )));
-            if snapshot.drive_connected {
-                ui.label(RichText::new("Google Drive").weak());
-            }
         });
         if snapshot.drive_connected {
             let account = display_text(&snapshot.drive_account, 220);
-            if account.trim().is_empty() {
-                ui.label(RichText::new("Google account connected").strong());
-            } else {
+            if !account.trim().is_empty() {
                 ui.add(egui::Label::new(RichText::new(&account).strong().size(17.)).truncate())
                     .on_hover_text(account);
             }
@@ -140,7 +135,6 @@ impl CloudControls {
         if snapshot.drive_auth_busy {
             ui.horizontal_wrapped(|ui| {
                 ui.spinner();
-                ui.label("Google Drive connection in progress");
                 if snapshot.drive_auth_can_cancel && ui.button("Cancel").clicked() {
                     let _ = commands.send(UiCommand::CancelDriveSignIn);
                 }
@@ -535,11 +529,7 @@ impl DrivePicker {
     }
 
     fn page(&mut self, ui: &mut Ui, snapshot: &Snapshot, commands: &Sender<UiCommand>) {
-        super::theme::section_title(
-            ui,
-            "Google Drive",
-            "Connect once, choose a destination, and keep your clips organized.",
-        );
+        super::theme::section_title(ui, "Google Drive", "");
         super::theme::card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.heading("Your Google account");

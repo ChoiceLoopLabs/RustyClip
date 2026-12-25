@@ -19,6 +19,7 @@ pub const PILL_RADIUS: u8 = 100;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Appearance {
     pub glass: bool,
+    pub medal: bool,
     pub frosted: bool,
     pub light: bool,
     pub accent: Accent,
@@ -29,6 +30,7 @@ impl Default for Appearance {
     fn default() -> Self {
         Self {
             glass: false,
+            medal: false,
             frosted: false,
             light: false,
             accent: Accent::Clear,
@@ -69,8 +71,34 @@ impl Accent {
         }
     }
 }
+// Exact flat colors sampled from public desktop documentation, excluding media pixels.
+const MEDAL_CHROME: C = C::from_rgb(0x16, 0x16, 0x17);
+const MEDAL_TOOLBAR: C = C::from_rgb(0x1F, 0x1F, 0x20);
+const MEDAL_POPUP_CARD: C = C::from_rgb(0x28, 0x28, 0x29);
+const MEDAL_FIELD: C = C::from_rgb(0x0D, 0x0D, 0x0E);
+const MEDAL_HOVER: C = C::from_rgb(0x2E, 0x2E, 0x2F);
+const MEDAL_RAIL_ACTIVE: C = C::from_rgb(0x3F, 0x3F, 0x40);
+const MEDAL_MUTED: C = C::from_rgb(0xB3, 0xB1, 0xB6);
+const MEDAL_BORDER: C = C::from_gray(0x31);
+const MEDAL_LIME: C = C::from_rgb(0xBF, 0xF8, 0x3E);
+const MEDAL_RED: C = C::from_rgb(0xD2, 0x47, 0x4E);
+
 pub fn tone(color: C) -> C {
     let a = appearance();
+    if a.medal {
+        return match color {
+            BG => C::BLACK,
+            SIDEBAR | CARD => MEDAL_CHROME,
+            HOVER => MEDAL_HOVER,
+            BORDER => MEDAL_BORDER,
+            TEXT | AMBER | AMBER_HOVER => C::WHITE,
+            MUTED => MEDAL_MUTED,
+            LIVE => MEDAL_RED,
+            READY => MEDAL_LIME,
+            PRIMARY_INK => MEDAL_FIELD,
+            _ => color,
+        };
+    }
     if color == AMBER || color == AMBER_HOVER {
         let hover = color == AMBER_HOVER;
         return match (a.accent, a.light, hover) {
@@ -124,7 +152,7 @@ pub fn tone(color: C) -> C {
 /// the exact same palette becomes fully opaque. Content is never globally faded.
 pub fn surface(color: C) -> C {
     let a = appearance();
-    if !a.glass {
+    if a.medal || !a.glass {
         return tone(color);
     }
     if color == BORDER {
@@ -149,6 +177,9 @@ pub fn surface(color: C) -> C {
 }
 /// Primary action material: clear in the neutral glass theme, colored only when explicitly selected.
 pub fn primary_fill(hover: f32) -> C {
+    if appearance().medal {
+        return MEDAL_HOVER;
+    }
     if appearance().glass && appearance().accent == Accent::Clear {
         blend(surface(CARD), surface(HOVER), hover)
     } else {
@@ -156,10 +187,76 @@ pub fn primary_fill(hover: f32) -> C {
     }
 }
 pub fn primary_ink() -> C {
+    if appearance().medal {
+        return C::WHITE;
+    }
     if appearance().glass && appearance().accent == Accent::Clear {
         tone(TEXT)
     } else {
         tone(PRIMARY_INK)
+    }
+}
+/// Keep lime reserved for meaningful actions, not the global chrome.
+pub fn warning_text() -> C {
+    if appearance().medal {
+        C::WHITE
+    } else {
+        tone(LIVE)
+    }
+}
+pub fn status_text(color: C) -> C {
+    if appearance().medal && color == tone(LIVE) {
+        C::WHITE
+    } else {
+        color
+    }
+}
+pub fn button_radius() -> u8 {
+    if appearance().medal {
+        7
+    } else {
+        PILL_RADIUS
+    }
+}
+pub fn cta_button(label: &str) -> egui::Button<'_> {
+    if appearance().medal {
+        egui::Button::new(RichText::new(label).color(C::from_gray(0x0E)).strong()).fill(MEDAL_LIME)
+    } else {
+        egui::Button::new(label)
+    }
+}
+pub fn toolbar_color() -> C {
+    if appearance().medal {
+        MEDAL_TOOLBAR
+    } else {
+        surface(CARD)
+    }
+}
+pub fn footer_color() -> Option<C> {
+    appearance().medal.then_some(MEDAL_TOOLBAR)
+}
+pub fn active_rail() -> C {
+    MEDAL_RAIL_ACTIVE
+}
+pub fn detail_surface() -> C {
+    if appearance().medal {
+        MEDAL_FIELD
+    } else {
+        surface(CARD)
+    }
+}
+pub fn settings_rail() -> C {
+    if appearance().medal {
+        C::from_rgb(0x2F, 0x2F, 0x30)
+    } else {
+        surface(SIDEBAR)
+    }
+}
+pub fn popup_card() -> C {
+    if appearance().medal {
+        MEDAL_POPUP_CARD
+    } else {
+        surface(CARD)
     }
 }
 pub fn shadow() -> egui::epaint::Shadow {
@@ -195,9 +292,9 @@ pub fn install(ctx: &egui::Context) {
     } else {
         0.22
     };
-    style.spacing.item_spacing = Vec2::new(9.0, 9.0);
-    style.spacing.button_padding = Vec2::new(14.0, 7.0);
-    style.spacing.interact_size = Vec2::new(44.0, 34.0);
+    style.spacing.item_spacing = Vec2::new(7.0, 7.0);
+    style.spacing.button_padding = Vec2::new(8.0, 4.0);
+    style.spacing.interact_size = Vec2::new(30.0, 27.0);
     style.spacing.menu_margin = egui::Margin::same(8);
     style
         .text_styles
@@ -220,8 +317,13 @@ pub fn install(ctx: &egui::Context) {
         egui::Visuals::dark()
     };
     vis.override_text_color = Some(tone(TEXT));
+    if appearance().medal {
+        vis.error_fg_color = warning_text();
+    }
     // Keep popups and editable fields opaque for reliable text readability.
-    vis.window_fill = if appearance().glass {
+    vis.window_fill = if appearance().medal {
+        MEDAL_TOOLBAR
+    } else if appearance().glass {
         C::from_black_alpha(205)
     } else {
         tone(CARD)
@@ -230,10 +332,17 @@ pub fn install(ctx: &egui::Context) {
     vis.window_shadow = shadow();
     vis.popup_shadow = shadow();
     vis.panel_fill = surface(BG);
-    vis.extreme_bg_color = surface(HOVER);
+    vis.extreme_bg_color = if appearance().medal {
+        MEDAL_FIELD
+    } else {
+        surface(HOVER)
+    };
     vis.faint_bg_color = surface(CARD);
     vis.code_bg_color = surface(SIDEBAR);
-    vis.window_stroke = Stroke::new(1.4f32, surface(BORDER));
+    vis.window_stroke = Stroke::new(
+        if appearance().medal { 1.0_f32 } else { 1.4_f32 },
+        surface(BORDER),
+    );
     vis.selection.bg_fill = primary_fill(0.7);
     vis.selection.stroke = Stroke::new(1.0f32, tone(AMBER));
     vis.hyperlink_color = tone(AMBER_HOVER);
@@ -244,18 +353,23 @@ pub fn install(ctx: &egui::Context) {
         &mut vis.widgets.active,
         &mut vis.widgets.open,
     ] {
-        w.corner_radius = egui::CornerRadius::same(PILL_RADIUS);
-        w.bg_stroke = Stroke::new(1.1f32, surface(BORDER));
+        w.corner_radius = egui::CornerRadius::same(7);
+        w.bg_stroke = Stroke::new(
+            if appearance().medal { 0.6_f32 } else { 1.1_f32 },
+            surface(BORDER),
+        );
         w.fg_stroke = Stroke::new(1.0f32, tone(TEXT));
     }
     vis.widgets.noninteractive.bg_fill = surface(SIDEBAR);
     vis.widgets.noninteractive.weak_bg_fill = surface(SIDEBAR);
     vis.widgets.noninteractive.fg_stroke.color = tone(MUTED);
-    vis.widgets.inactive.bg_fill = surface(CARD);
-    vis.widgets.inactive.weak_bg_fill = surface(CARD);
+    vis.widgets.inactive.bg_fill = toolbar_color();
+    vis.widgets.inactive.weak_bg_fill = toolbar_color();
     vis.widgets.hovered.bg_fill = surface(HOVER);
     vis.widgets.hovered.weak_bg_fill = surface(HOVER);
-    vis.widgets.hovered.bg_stroke.color = if appearance().light {
+    vis.widgets.hovered.bg_stroke.color = if appearance().medal {
+        C::WHITE
+    } else if appearance().light {
         tone(BORDER)
     } else {
         C::from_white_alpha(230)
@@ -302,9 +416,7 @@ impl GlassFrame {
     ) -> egui::InnerResponse<R> {
         let response = self.frame.show(ui, content);
         let rect = response.response.rect;
-        if ui.is_rect_visible(rect) {
-            edge_finish(ui.painter(), rect, f32::from(self.radius));
-        }
+        let _ = (rect, self.radius);
         response
     }
 }
@@ -314,12 +426,25 @@ pub fn glass_frame(color: C, radius: u8) -> GlassFrame {
     GlassFrame {
         frame: egui::Frame::new()
             .fill(surface(color))
-            .stroke(Stroke::new(1.15_f32, surface(BORDER)))
-            .shadow(shadow())
+            .stroke(Stroke::new(
+                0.5_f32,
+                if appearance().medal {
+                    MEDAL_BORDER
+                } else {
+                    C::from_white_alpha(48)
+                },
+            ))
             .corner_radius(radius)
             .inner_margin(egui::Margin::same(16)),
         radius,
     }
+}
+
+pub fn flat_card() -> egui::Frame {
+    egui::Frame::new()
+        .fill(surface(CARD))
+        .corner_radius(8)
+        .inner_margin(10)
 }
 
 pub fn card() -> GlassFrame {
@@ -460,7 +585,9 @@ pub fn liquid_pill(p: &egui::Painter, rect: egui::Rect, fill: C, hover: f32, foc
         let t = ((pt.y - top) / (bottom - top).max(1.)).clamp(0., 1.);
         let top_tint = C::from_rgba_unmultiplied(245, 245, 245, fill.a());
         let low_tint = C::from_rgba_unmultiplied(18, 18, 18, fill.a());
-        let c = if t < 0.5 {
+        let c = if appearance().medal {
+            fill
+        } else if t < 0.5 {
             blend(fill, top_tint, (1. - 2. * t) * 0.14)
         } else {
             blend(fill, low_tint, (2. * t - 1.) * 0.09)
@@ -471,7 +598,9 @@ pub fn liquid_pill(p: &egui::Painter, rect: egui::Rect, fill: C, hover: f32, foc
         mesh.add_triangle(0, i as u32 + 1, ((i + 1) % border.len()) as u32 + 1);
     }
     p.add(Shape::mesh(mesh));
-    let rim = if focus {
+    let rim = if appearance().medal && !focus {
+        MEDAL_BORDER
+    } else if focus {
         tone(AMBER)
     } else if appearance().light {
         tone(BORDER)
@@ -485,7 +614,7 @@ pub fn liquid_pill(p: &egui::Painter, rect: egui::Rect, fill: C, hover: f32, foc
 }
 
 pub fn secondary(label: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(label).size(12.).strong()).corner_radius(PILL_RADIUS)
+    egui::Button::new(RichText::new(label).size(12.).strong()).corner_radius(button_radius())
 }
 
 pub fn section_title(ui: &mut egui::Ui, name: &str, description: &str) {
@@ -687,6 +816,33 @@ mod tests {
         )
         .is_none());
     }
+    #[test]
+    fn medal_palette_uses_exact_opaque_reference_values() {
+        APPEARANCE.with(|p| {
+            p.set(Appearance {
+                medal: true,
+                glass: true,
+                ..Appearance::default()
+            })
+        });
+        assert_eq!(surface(BG), C::BLACK);
+        assert_eq!(surface(SIDEBAR), C::from_rgb(22, 22, 23));
+        assert_eq!(surface(CARD), C::from_rgb(22, 22, 23));
+        assert_eq!(toolbar_color(), C::from_rgb(31, 31, 32));
+        assert_eq!(footer_color(), Some(C::from_rgb(31, 31, 32)));
+        assert_eq!(popup_card(), C::from_rgb(40, 40, 41));
+        assert_eq!(detail_surface(), C::from_rgb(13, 13, 14));
+        assert_eq!(active_rail(), C::from_rgb(63, 63, 64));
+        assert_eq!(surface(BORDER), C::from_gray(49));
+        assert_eq!(tone(TEXT), C::WHITE);
+        assert_eq!(tone(MUTED), C::from_rgb(179, 177, 182));
+        assert_eq!(tone(READY), C::from_rgb(191, 248, 62));
+        assert_eq!(tone(AMBER), C::WHITE);
+        assert_eq!(primary_fill(0.), C::from_rgb(46, 46, 47));
+        assert_eq!(primary_ink(), C::WHITE);
+        APPEARANCE.with(|p| p.set(Appearance::default()));
+    }
+
     #[test]
     fn clear_glass_controls_are_neutral_and_translucent() {
         APPEARANCE.with(|p| {
