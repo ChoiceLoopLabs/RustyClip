@@ -1,15 +1,17 @@
 //! Clip detail view. The timeline shows cached real video frames; playback uses the Windows player.
 use super::library::{
-    byte_label, date_label, duration_label, full_uv, game_label, paint_texture, position_label,
-    send, status_display, TextureCache, ACTIVE, BORDER, GOLD, INK, MUTED, PANEL,
+    byte_label, collect_visible_thumbnail, date_label, duration_label, full_uv, game_label,
+    paint_texture, position_label, send, status_display, thumbnail_eligible, thumbnail_failed,
+    thumbnail_path, thumbnail_placeholder, timeline_path, PreviewAccess, TextureCache, ACTIVE,
+    BORDER, GOLD, INK, MUTED, PANEL,
 };
 use super::theme;
 use crate::ui_model::{ClipRow, ClipStatus, UiCommand};
 use eframe::egui::{
     self, pos2, vec2, Align, Color32, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
 };
-use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
+use std::{collections::HashSet, path::Path, sync::mpsc::Sender};
 
 const SHEET_FRAMES: usize = 5;
 
@@ -30,12 +32,14 @@ enum Dialog {
 }
 
 impl ClipViewer {
-    pub fn show(
+    pub(super) fn show(
         &mut self,
         ui: &mut Ui,
         clip: &ClipRow,
         drive_ready: bool,
+        access: PreviewAccess,
         tx: &Sender<UiCommand>,
+        visible: &mut Vec<String>,
     ) -> bool {
         if self.selected.as_deref() != Some(&clip.id) {
             self.select(clip);
@@ -73,8 +77,12 @@ impl ClipViewer {
         }
         ui.add_space(4.0);
 
-        let thumb = self.cache.get(clip.thumbnail.as_deref(), ui.ctx());
-        let sheet = self.cache.get(clip.contact_sheet.as_deref(), ui.ctx());
+        let path = thumbnail_path(clip, access);
+        let thumb = self.cache.get(path, ui.ctx());
+        let cache_failed = self.cache.failed_for(path);
+        // Only a verified, ordinary local clip may show the sampled timeline.
+        // Archived clips use a Drive-provided still and play in the browser.
+        let sheet = self.cache.get(timeline_path(clip), ui.ctx());
         let scroll = egui::ScrollArea::vertical()
             .id_salt(("clip-details", &clip.id))
             .auto_shrink([false, false]);
@@ -94,6 +102,8 @@ impl ClipViewer {
                         "Temporary staging · kept until Drive verification"
                     } else if clip.local {
                         "Local file available"
+                    } else if clip.drive_link.is_some() {
+                        "Cloud only - watch in Google Drive"
                     } else {
                         "No local file"
                     }
@@ -113,7 +123,7 @@ impl ClipViewer {
                     ui.vertical(|ui| {
                         ui.set_width(media);
                         ui.set_max_width(media);
-                        self.preview(ui, clip, tx, thumb.as_ref(), sheet.as_ref());
+                        self.preview(ui, clip, access, tx, thumb.as_ref(), sheet.as_ref(), cache_failed, visible);
                         ui.add_space(7.);
                         self.actions(ui, clip, drive_ready, tx);
                     });
@@ -125,7 +135,7 @@ impl ClipViewer {
                     });
                 });
             } else {
-                self.preview(ui, clip, tx, thumb.as_ref(), sheet.as_ref());
+                self.preview(ui, clip, access, tx, thumb.as_ref(), sheet.as_ref(), cache_failed, visible);
                 ui.add_space(7.);
                 self.actions(ui, clip, drive_ready, tx);
                 ui.add_space(10.0);
@@ -141,6 +151,14 @@ impl ClipViewer {
             self.dialog = draw_dialog(ui.ctx(), clip, tx, dialog);
         }
         true
+    }
+
+    pub(super) fn clear_previews(&mut self) {
+        self.cache = TextureCache::default();
+    }
+
+    pub(super) fn retain_preview_paths(&mut self, allowed: &HashSet<&Path>) {
+        self.cache.retain_paths(allowed);
     }
 
     fn select(&mut self, clip: &ClipRow) {
@@ -159,9 +177,12 @@ impl ClipViewer {
         &mut self,
         ui: &mut Ui,
         clip: &ClipRow,
+        access: PreviewAccess,
         tx: &Sender<UiCommand>,
         thumb: Option<&egui::TextureHandle>,
         sheet: Option<&egui::TextureHandle>,
+        cache_failed: bool,
+        visible: &mut Vec<String>,
     ) {
         let playable = clip.local || clip.drive_link.is_some();
         let width = ui.available_width().max(1.0);
@@ -175,6 +196,9 @@ impl ClipViewer {
                 Sense::hover()
             },
         );
+        if ui.is_rect_visible(preview) {
+            collect_visible_thumbnail(visible, clip, access);
+        }
         let painter = ui.painter_at(preview);
         let (texture, uv) = if sheet.is_some() {
             (sheet, frame_uv(self.scrub))
@@ -184,10 +208,10 @@ impl ClipViewer {
         let still_waiting = self
             .preview_requested_at
             .is_some_and(|t| t.elapsed() < Duration::from_secs(15));
-        let empty = if still_waiting {
-            "Loading clip preview…"
+        let empty = if clip.local && still_waiting && !thumbnail_failed(clip, cache_failed) {
+            "Loading clip preview..."
         } else {
-            "No preview available"
+            thumbnail_placeholder(clip, access, cache_failed)
         };
         paint_texture(&painter, preview, texture, uv, empty);
         painter.rect_stroke(
@@ -257,6 +281,39 @@ impl ClipViewer {
         }
 
         ui.add_space(8.0);
+        if !clip.local {
+            ui.label(
+                RichText::new(if thumb.is_some() {
+                    "Google Drive still image. Use Play in Drive for full video and audio."
+                } else if thumbnail_failed(clip, cache_failed) && thumbnail_eligible(clip, access) {
+                    "Drive thumbnail could not be loaded. Retry the thumbnail or play in Drive."
+                } else if thumbnail_eligible(clip, access) {
+                    "A Drive thumbnail is being prepared. No video is downloaded."
+                } else if clip.drive_link.is_some() && !clip.metadata_unverified {
+                    "Connect Google Drive to load a cloud thumbnail."
+                } else {
+                    "No verified Drive thumbnail is available for this clip."
+                })
+                .small()
+                .color(theme::tone(MUTED)),
+            );
+        }
+        if thumbnail_eligible(clip, access) && thumbnail_failed(clip, cache_failed) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Thumbnail unavailable.")
+                        .small()
+                        .color(theme::warning_text()),
+                );
+                if ui.small_button("Retry thumbnail").clicked()
+                    && tx.send(UiCommand::RetryThumbnail(clip.id.clone())).is_ok()
+                {
+                    if let Some(path) = clip.thumbnail.as_deref() {
+                        self.cache.invalidate(path);
+                    }
+                }
+            });
+        }
         if clip.local && !clip.cloud_staging && sheet.is_none() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -388,7 +445,19 @@ impl ClipViewer {
                 }
             }
             if clip.drive_link.is_some() {
-                if ui.button("Open in Drive").clicked() {
+                let open = if clip.local {
+                    ui.button("Open in Drive")
+                } else {
+                    ui.add(
+                        egui::Button::new(
+                            RichText::new("Play in Drive")
+                                .strong()
+                                .color(theme::primary_ink()),
+                        )
+                        .fill(theme::primary_fill(0.4)),
+                    )
+                };
+                if open.clicked() {
                     send(tx, UiCommand::OpenClipDrive(clip.id.clone()));
                 }
                 if ui.add(theme::cta_button("Copy link")).clicked() {

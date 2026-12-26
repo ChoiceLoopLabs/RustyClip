@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.11.9 - Voice clipping development candidate (unpublished)
+
+- Opt-in hands-free replay activation using a separately provisioned and verified offline Vosk model, native Windows microphone capture, fast grammar prefilter and unrestricted exact-command verification. Built-in and optional custom phrases; no cloud speech recognition.
+- Dedicated Voice Clipping settings for microphone, sensitivity, activity, command testing and shared save sound. Voice recognition is independent of audio included in clips.
+- Existing replay pipeline, clip duration, capture preferences, upload policy and hotkeys are reused; stale, unready and overlapping voice triggers are rejected.
+- Real microphone, fullscreen gameplay, prolonged background noise, broad device/language support and live Google Drive still require owner-assisted verification before release.
+
+## 0.11.8 - Drive preview development candidate (unpublished)
+
+- New saved local clips automatically receive a representative 832×468 JPEG using bounded single-frame seeks; retry skips dark transition frames when another actual video frame is brighter.
+- Drive-only rows request the current Drive-native thumbnail using the existing narrow OAuth grant, without fetching video. Preview retrieval is visible-row driven, limited to two concurrent jobs, cancelled on scroll/navigation, and uses a private raster-only grant/file cache. Thumbnail loading and error states include retry controls.
+- Newly verified Drive-only captures can generate and retain a thumbnail image before verified staging removal; a best-effort same-file Drive thumbnail hint is sent only if Drive has no native thumbnail. No separate Drive image file, video duplication, or sharing changes.
+- The previous measured title/date grouping and exact-UUID retry lookup improvements are included. Candidate build does not publish or install itself.
+- Drive-only video still opens in the authenticated browser. No automatic full-video download or background hover-video decoding; unavailable provider thumbnails show an actionable retry. Cached local timeline sheets can cycle their five sampled frames on grid hover, without invoking a video decoder; reduced-motion mode disables the animation.
+
 ## 0.11.7 - Capture, storage and usability reliability (prerelease)
 
 - Library-first native Rust dashboard with optional Medal Dark charcoal palette, compact navigation, and existing Liquid Glass/Frosted/Solid appearance options; existing appearance preferences remain honored. Improved clip filtering/counts, status contrast, long label truncation, reduced-motion notifications and uncluttered controls.

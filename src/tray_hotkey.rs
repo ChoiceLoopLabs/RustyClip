@@ -29,6 +29,9 @@ use windows_sys::Win32::{
 #[derive(Debug, Clone)]
 pub enum Action {
     Clip,
+    VoiceClip(crate::config::VoiceOptions, std::time::Instant),
+    TestVoiceClip,
+    ScanVoiceDevices,
     TogglePause,
     PickFolder,
     ConnectDrive,

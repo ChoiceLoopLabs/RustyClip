@@ -23,6 +23,7 @@ fn json_status(
     bridge: &Bridge,
     account: &str,
     profile_safe: bool,
+    preview_ready: bool,
     destination_ready: bool,
     mut clips: Vec<crate::ui_model::ClipRow>,
 ) -> Snapshot {
@@ -64,6 +65,7 @@ fn json_status(
         drive_name: cfg.drive.label(),
         drive_connected: profile_safe && !account.trim().is_empty(),
         drive_profile_safe: profile_safe,
+        drive_preview_ready: profile_safe && preview_ready,
         drive_account: account.to_owned(),
         production_client_ready: crate::config::production_client_ready(),
         production_picker_ready: profile_safe && cfg.drive.credentials().is_ok(),
@@ -90,6 +92,7 @@ fn json_status(
             .as_ref()
             .map(|l| l.audio_outputs.clone())
             .unwrap_or_default(),
+        voice: live.as_ref().map(|l| l.voice.clone()).unwrap_or_default(),
         drive_client_ready: profile_safe && cfg.drive.credentials().is_ok(),
         drive_auth_busy: live.as_ref().is_some_and(|l| l.auth_busy),
         drive_auth_can_cancel: live.as_ref().is_some_and(|l| l.auth_can_cancel),
@@ -233,6 +236,7 @@ pub async fn work(
     let mut was_active = false;
     let mut clips = Vec::new();
     let mut pending = HashSet::new();
+    let mut preview_jobs = crate::preview_jobs::PreviewJobs::default();
     let mut account = String::new();
     let mut cloud_profile_safe = false;
     let mut profile_check = Instant::now() - Duration::from_secs(5);
@@ -278,6 +282,7 @@ pub async fn work(
                         .map(|(_, session)| (c.profile, *session, auth_epoch))
                 });
             if !was_active || auth != account_profile {
+                preview_jobs.reset_grant(auth.as_ref().and_then(|(_, session, _)| *session));
                 account.clear();
                 if let Some(task) = account_task.take() {
                     let task: tokio::task::JoinHandle<String> = task;
@@ -301,6 +306,15 @@ pub async fn work(
                 }
             }
             let mut dirty = !was_active;
+            let auth_busy = bridge.live.lock().map(|l| l.auth_busy).unwrap_or(true);
+            let preview_session = if auth_busy || !cloud_profile_safe {
+                None
+            } else {
+                account_profile
+                    .as_ref()
+                    .and_then(|(_, session, _)| *session)
+            };
+            let mut preview_dirty = preview_jobs.set_session(preview_session);
             while let Ok((id, sheet)) = done_rx.try_recv() {
                 pending.remove(&(id, sheet));
                 dirty = true;
@@ -619,6 +633,14 @@ pub async fn work(
                             "Completed jobs cleared. Clips and Drive links were kept.",
                         );
                     }),
+                    UiCommand::VisibleThumbnails(ids) => {
+                        preview_dirty |= preview_jobs.set_visible(ids);
+                        Ok(())
+                    }
+                    UiCommand::RetryThumbnail(id) => {
+                        preview_dirty |= preview_jobs.retry(&id);
+                        Ok(())
+                    }
                     request @ (UiCommand::PrepareThumbnail(_) | UiCommand::PreparePreview(_)) => {
                         let sheet = matches!(&request, UiCommand::PreparePreview(_));
                         let (UiCommand::PrepareThumbnail(id) | UiCommand::PreparePreview(id)) =
@@ -666,6 +688,12 @@ pub async fn work(
                         .map_err(|_| anyhow!("Recorder is closing.")),
                     UiCommand::SaveSettings(next) => tx
                         .send(Action::ApplyStudio(next))
+                        .map_err(|_| anyhow!("Recorder is closing.")),
+                    UiCommand::TestVoiceClip => tx
+                        .send(Action::TestVoiceClip)
+                        .map_err(|_| anyhow!("Recorder is closing.")),
+                    UiCommand::ScanVoiceDevices => tx
+                        .send(Action::ScanVoiceDevices)
                         .map_err(|_| anyhow!("Recorder is closing.")),
                     UiCommand::ScanDevices => {
                         let b = bridge.clone();
@@ -772,23 +800,33 @@ pub async fn work(
                 }
                 last_scan = Instant::now();
             }
-            if dirty || last_publish.elapsed() >= Duration::from_millis(330) {
+            let (changed_previews, local_refresh) =
+                preview_jobs.tick(&paths, &current, &clips).await;
+            preview_dirty |= changed_previews;
+            if local_refresh {
+                last_scan = Instant::now() - Duration::from_secs(4);
+            }
+            if dirty || preview_dirty || last_publish.elapsed() >= Duration::from_millis(330) {
+                let mut visible_clips = clips.clone();
+                preview_jobs.overlay(&mut visible_clips);
                 bridge.snapshot(&json_status(
                     &paths,
                     &current,
                     &bridge,
                     &account,
                     cloud_profile_safe,
+                    preview_session.is_some(),
                     account_profile
                         .as_ref()
                         .and_then(|(_, session, _)| *session)
                         .and_then(|session| current.drive.destination_for_session(session).ok())
                         .is_some(),
-                    clips.clone(),
+                    visible_clips,
                 ));
                 last_publish = Instant::now();
             }
         } else if was_active {
+            preview_jobs.close();
             clips.clear();
         }
         was_active = active;

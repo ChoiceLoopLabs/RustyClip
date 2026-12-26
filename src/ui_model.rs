@@ -11,6 +11,14 @@ pub enum ClipStatus {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PreviewState {
+    #[default]
+    Missing,
+    Loading,
+    Failed,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClipAudioTrack {
@@ -46,6 +54,8 @@ pub struct ClipRow {
     pub status: ClipStatus,
     pub progress: Option<u8>,
     pub thumbnail: Option<PathBuf>,
+    #[serde(default)]
+    pub preview_state: PreviewState,
     pub contact_sheet: Option<PathBuf>,
     pub drive_link: Option<String>,
     pub local: bool,
@@ -104,6 +114,10 @@ pub struct SettingsData {
     pub organize_by_game: bool,
     pub start_buffer_on_launch: bool,
     pub clip_saved_sound: bool,
+    pub voice_enabled: bool,
+    pub voice_microphone: Option<String>,
+    pub voice_phrase: String,
+    pub voice_sensitivity: u8,
     pub start_with_windows: bool,
     pub close_to_tray: bool,
     pub appearance_mode: String,
@@ -116,6 +130,7 @@ pub struct SettingsData {
 }
 impl Default for SettingsData {
     fn default() -> Self {
+        let voice = crate::config::VoiceOptions::default();
         Self {
             hotkey: "Alt+F10".into(),
             buffer_seconds: 30,
@@ -150,6 +165,10 @@ impl Default for SettingsData {
             organize_by_game: false,
             start_buffer_on_launch: false,
             clip_saved_sound: true,
+            voice_enabled: voice.enabled,
+            voice_microphone: voice.microphone,
+            voice_phrase: voice.phrase,
+            voice_sensitivity: voice.sensitivity,
             start_with_windows: false,
             close_to_tray: true,
             appearance_mode: "medal".into(),
@@ -169,6 +188,30 @@ impl Default for SettingsData {
 pub struct DetectedWindowHint {
     pub id: u64,
     pub game_title: String,
+}
+
+/// UI-safe recognition states. Never transport raw speech or PCM over IPC.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VoiceStatus {
+    #[default]
+    Disabled,
+    Starting,
+    Listening,
+    Detected,
+    Unavailable,
+    Testing,
+    TestPassed,
+    TestTimedOut,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceInfo {
+    pub state: VoiceStatus,
+    pub detail: String,
+    pub level: Option<u8>,
+    /// Local input token ID and human-readable display name.
+    pub devices: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -192,6 +235,8 @@ pub struct Snapshot {
     pub mic_audio_level: Option<f32>,
     #[serde(default)]
     pub audio_outputs: Vec<(String, String)>,
+    #[serde(default)]
+    pub voice: VoiceInfo,
     pub buffered_seconds: u32,
     pub buffer_seconds: u32,
     pub recording: bool,
@@ -201,6 +246,9 @@ pub struct Snapshot {
     pub drive_connected: bool,
     #[serde(default)]
     pub drive_profile_safe: bool,
+    /// A locally verified OAuth grant is present, even while the account label is loading.
+    #[serde(default)]
+    pub drive_preview_ready: bool,
     #[serde(default)]
     pub drive_client_ready: bool,
     #[serde(default)]
@@ -243,6 +291,7 @@ impl Default for Snapshot {
             loopback_status: None,
             mic_audio_level: None,
             audio_outputs: Vec::new(),
+            voice: VoiceInfo::default(),
             buffered_seconds: 0,
             buffer_seconds: 30,
             recording: false,
@@ -251,6 +300,7 @@ impl Default for Snapshot {
             drive_name: "Not selected".into(),
             drive_connected: false,
             drive_profile_safe: false,
+            drive_preview_ready: false,
             drive_client_ready: false,
             production_client_ready: false,
             production_picker_ready: false,
@@ -334,6 +384,9 @@ pub enum UiCommand {
     QueueClip(String),
     PreparePreview(String),
     PrepareThumbnail(String),
+    /// Visible, prioritized IDs only; the recorder cancels obsolete thumbnail jobs.
+    VisibleThumbnails(Vec<String>),
+    RetryThumbnail(String),
     RetryUpload(String),
     ClearCompleted,
     ListFolders {
@@ -350,6 +403,8 @@ pub enum UiCommand {
     SaveSettings(SettingsData),
     SaveHotkey(String),
     ScanDevices,
+    TestVoiceClip,
+    ScanVoiceDevices,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum AppEvent {
@@ -389,5 +444,66 @@ mod detected_window_hint_tests {
         assert_eq!(hint.len(), 2);
         assert_eq!(hint["id"], 42);
         assert_eq!(hint["game_title"], "Synthetic Game");
+    }
+}
+
+#[cfg(test)]
+mod voice_model_tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_and_state_packets_default_to_disabled_voice() {
+        let mut json = serde_json::to_value(Snapshot::default()).unwrap();
+        let object = json.as_object_mut().unwrap();
+        object.remove("voice");
+        let settings = object.get_mut("settings").unwrap().as_object_mut().unwrap();
+        for name in [
+            "voice_enabled",
+            "voice_microphone",
+            "voice_phrase",
+            "voice_sensitivity",
+        ] {
+            settings.remove(name);
+        }
+        let decoded: Snapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.voice, VoiceInfo::default());
+        assert_eq!(decoded.voice.state, VoiceStatus::Disabled);
+        assert!(!decoded.settings.voice_enabled);
+        assert!(decoded.settings.voice_microphone.is_none());
+        assert_eq!(decoded.settings.voice_phrase, "Hey Rusty, clip that.");
+        assert_eq!(decoded.settings.voice_sensitivity, 65);
+        let partial: VoiceInfo = serde_json::from_str("{}").unwrap();
+        assert_eq!(partial, VoiceInfo::default());
+    }
+
+    #[test]
+    fn voice_ipc_roundtrips_status_devices_and_commands_without_audio_data() {
+        let states = [
+            VoiceStatus::Disabled,
+            VoiceStatus::Starting,
+            VoiceStatus::Listening,
+            VoiceStatus::Detected,
+            VoiceStatus::Unavailable,
+            VoiceStatus::Testing,
+            VoiceStatus::TestPassed,
+            VoiceStatus::TestTimedOut,
+        ];
+        for state in states {
+            let voice = VoiceInfo {
+                state,
+                detail: "Synthetic voice status".into(),
+                level: Some(23),
+                devices: vec![("fixture-id".into(), "Fixture Mic".into())],
+            };
+            let encoded = serde_json::to_value(&voice).unwrap();
+            assert_eq!(encoded.as_object().unwrap().len(), 4);
+            let restored: VoiceInfo = serde_json::from_value(encoded).unwrap();
+            assert_eq!(restored, voice);
+        }
+        for action in [UiCommand::TestVoiceClip, UiCommand::ScanVoiceDevices] {
+            let encoded = serde_json::to_string(&action).unwrap();
+            let restored: UiCommand = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(serde_json::to_string(&restored).unwrap(), encoded);
+        }
     }
 }

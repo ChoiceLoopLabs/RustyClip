@@ -9,7 +9,7 @@ use eframe::egui::{self, RichText};
 use global_hotkey::hotkey::HotKey;
 
 use super::theme::{self, AMBER, MUTED, READY, TEXT};
-use crate::ui_model::{AppEvent, SettingsData, Snapshot, UiCommand};
+use crate::ui_model::{AppEvent, SettingsData, Snapshot, UiCommand, VoiceStatus};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum SettingsTab {
@@ -17,6 +17,7 @@ enum SettingsTab {
     Appearance,
     Recorder,
     Audio,
+    Voice,
     Hotkeys,
     Drive,
     System,
@@ -36,6 +37,8 @@ pub struct SettingsView {
     scan_pending: bool,
     suggestion_pending: Option<(u64, Instant)>,
     scan_since: Option<Instant>,
+    voice_scan_sent: Option<Instant>,
+    voice_test_sent: Option<Instant>,
     scanned: bool,
     capturing: bool,
     pending_hotkey: Option<String>,
@@ -317,6 +320,7 @@ impl SettingsView {
                         (SettingsTab::Recorder, "Recorder & quality"),
                         (SettingsTab::Hotkeys, "Capture hotkeys"),
                         (SettingsTab::Audio, "Audio"),
+                        (SettingsTab::Voice, "Voice clipping"),
                     ][..],
                 ),
                 (
@@ -350,6 +354,7 @@ impl SettingsView {
                     SettingsTab::Appearance => "Appearance",
                     SettingsTab::Recorder => "Recorder & quality",
                     SettingsTab::Audio => "Audio",
+                    SettingsTab::Voice => "Voice clipping",
                     SettingsTab::Hotkeys => "Capture hotkeys",
                     SettingsTab::Drive => "Google Drive",
                     SettingsTab::System => "System",
@@ -389,6 +394,7 @@ impl SettingsView {
                             SettingsTab::Appearance => self.appearance(ui, &mut cfg),
                             SettingsTab::Recorder => self.recorder(ui, &mut cfg, snapshot, tx),
                             SettingsTab::Audio => self.audio(ui, &mut cfg, snapshot, tx),
+                            SettingsTab::Voice => self.voice(ui, &mut cfg, snapshot, tx),
                             SettingsTab::Hotkeys => self.hotkey(ui, &mut cfg, snapshot, tx),
                             SettingsTab::Drive => self.drive(ui, &mut cfg, snapshot, tx),
                             SettingsTab::System => self.system(ui, &mut cfg, tx),
@@ -884,6 +890,164 @@ impl SettingsView {
         );
     }
 
+    fn voice(
+        &mut self,
+        ui: &mut egui::Ui,
+        cfg: &mut SettingsData,
+        snapshot: &Snapshot,
+        tx: &Sender<UiCommand>,
+    ) {
+        card(
+            ui,
+            "Voice clipping",
+            "Say a built-in or custom alternate phrase to save the replay buffer hands-free.",
+            |ui| {
+                ui.checkbox(&mut cfg.voice_enabled, "Enable voice clipping");
+                helper(ui, "Off by default. Saving this opt-in allows RustyClip to listen to the chosen microphone on this PC while the tray recorder is running. The voice listener does not save or upload speech recordings.");
+                helper(ui, "This is separate from replay microphone audio. To stop listening, disable voice clipping and save settings. The existing clip hotkey still works.");
+                helper(ui, "Offline English recognition requires the verified VoicePack installed next to RustyClip. Test your phrase first. Background voices can still trigger a clip.");
+
+                ui.separator();
+                settings_grid(ui, "voice_command_settings", |ui| {
+                    ui.label("Activation phrase");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut cfg.voice_phrase)
+                            .desired_width(control_width(ui))
+                            .char_limit(120)
+                            .hint_text("Hey Rusty, clip that"),
+                    );
+                    ui.end_row();
+
+                    ui.label("Microphone");
+                    voice_device(ui, &snapshot.voice.devices, &mut cfg.voice_microphone);
+                    ui.end_row();
+
+                    ui.label("Sensitivity");
+                    ui.add(egui::Slider::new(&mut cfg.voice_sensitivity, 1..=100).suffix("%"));
+                    ui.end_row();
+                });
+                helper(ui, "Higher sensitivity allows more permissive recognition. Lower it if clips trigger accidentally.");
+                if cfg
+                    .voice_microphone
+                    .as_ref()
+                    .is_some_and(|id| !snapshot.voice.devices.iter().any(|(key, _)| key == id))
+                {
+                    ui.label(RichText::new("The saved microphone is not in the current device list. Refresh or choose Windows default.").small().color(theme::tone(AMBER)));
+                }
+
+                ui.horizontal_wrapped(|ui| {
+                    // Enumeration is an explicit action; visiting this page never
+                    // starts the recognizer or implicitly opts the user in.
+                    let pending = self
+                        .voice_scan_sent
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+                    if ui
+                        .add_enabled(!pending, theme::secondary("Refresh microphones"))
+                        .clicked()
+                        && self.send(tx, UiCommand::ScanVoiceDevices)
+                    {
+                        self.voice_scan_sent = Some(Instant::now());
+                    }
+                    if pending {
+                        helper(ui, "Device refresh requested.");
+                    } else if snapshot.voice.devices.is_empty() {
+                        helper(
+                            ui,
+                            "No microphones listed yet; Windows default is still available.",
+                        );
+                    }
+                });
+                ui.separator();
+                ui.checkbox(
+                    &mut cfg.clip_saved_sound,
+                    "Play a confirmation sound when a clip is saved",
+                );
+                helper(ui, "Uses the same successful-save chime as the clip hotkey (not an upload or voice test).");
+            },
+        );
+
+        card(
+            ui,
+            "Voice status",
+            "Live status reflects the active settings, not unsaved changes.",
+            |ui| {
+                let state = if snapshot.settings.voice_enabled {
+                    &snapshot.voice.state
+                } else {
+                    &VoiceStatus::Disabled
+                };
+                let (label, color) = voice_status_label(state);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(label).strong().color(color));
+                    if matches!(state, VoiceStatus::Starting | VoiceStatus::Testing) {
+                        ui.spinner();
+                    }
+                });
+                if snapshot.settings.voice_enabled && !snapshot.voice.detail.is_empty() {
+                    ui.label(
+                        RichText::new(&snapshot.voice.detail)
+                            .small()
+                            .color(theme::tone(MUTED)),
+                    );
+                } else if !snapshot.settings.voice_enabled {
+                    helper(ui, "Voice clipping is disabled in the active settings.");
+                }
+                if let Some(level) = snapshot
+                    .voice
+                    .level
+                    .filter(|_| snapshot.settings.voice_enabled)
+                {
+                    ui.label(RichText::new("Live microphone level").small().strong());
+                    ui.add(
+                        egui::ProgressBar::new(f32::from(level.min(100)) / 100.0)
+                            .desired_width(ui.available_width().min(300.0))
+                            .show_percentage(),
+                    );
+                } else {
+                    helper(
+                        ui,
+                        "Microphone level is unavailable until the voice listener supplies it.",
+                    );
+                }
+
+                let voice_changed = voice_options_differ(cfg, &snapshot.settings);
+                if voice_changed {
+                    helper(
+                        ui,
+                        if snapshot.settings.voice_enabled && !cfg.voice_enabled {
+                            "Listening remains active until you save the disable change."
+                        } else {
+                            "Save settings to apply your voice clipping changes."
+                        },
+                    );
+                }
+
+                let reason =
+                    voice_test_block_reason(cfg, snapshot, self.waiting, self.external_change);
+                let request_pending = self
+                    .voice_test_sent
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+                if ui
+                    .add_enabled(
+                        reason.is_none() && !request_pending,
+                        theme::secondary("Test Voice Command"),
+                    )
+                    .on_disabled_hover_text(reason.unwrap_or("The test request is pending."))
+                    .clicked()
+                    && self.send(tx, UiCommand::TestVoiceClip)
+                {
+                    self.voice_test_sent = Some(Instant::now());
+                }
+                if let Some(reason) = reason {
+                    helper(ui, reason);
+                } else if request_pending {
+                    helper(ui, "Starting voice test.");
+                }
+                helper(ui, "During a test, say the exact activation phrase. A successful test does not save a clip.");
+            },
+        );
+    }
+
     fn apply_recorded_hotkey(
         &mut self,
         cfg: &mut SettingsData,
@@ -1177,6 +1341,78 @@ impl SettingsView {
     }
 }
 
+fn voice_options_differ(draft: &SettingsData, active: &SettingsData) -> bool {
+    draft.voice_enabled != active.voice_enabled
+        || draft.voice_microphone != active.voice_microphone
+        || draft.voice_phrase != active.voice_phrase
+        || draft.voice_sensitivity != active.voice_sensitivity
+        || draft.clip_saved_sound != active.clip_saved_sound
+}
+
+fn voice_test_block_reason(
+    draft: &SettingsData,
+    snapshot: &Snapshot,
+    waiting: bool,
+    external_change: bool,
+) -> Option<&'static str> {
+    if !draft.voice_enabled || !snapshot.settings.voice_enabled {
+        return Some("Enable voice clipping and save settings before testing.");
+    }
+    if waiting || external_change || draft != &snapshot.settings {
+        return Some("Apply your settings changes before testing.");
+    }
+    match snapshot.voice.state {
+        VoiceStatus::Listening
+        | VoiceStatus::Detected
+        | VoiceStatus::TestPassed
+        | VoiceStatus::TestTimedOut => None,
+        VoiceStatus::Testing => Some("A voice test is already running."),
+        VoiceStatus::Unavailable => {
+            Some("Voice recognition is unavailable. Check the microphone and the status above.")
+        }
+        VoiceStatus::Disabled | VoiceStatus::Starting => {
+            Some("Wait for the voice listener to become ready.")
+        }
+    }
+}
+
+fn voice_status_label(state: &VoiceStatus) -> (&'static str, egui::Color32) {
+    match state {
+        VoiceStatus::Disabled => ("Disabled", theme::tone(MUTED)),
+        VoiceStatus::Starting => ("Starting", theme::tone(AMBER)),
+        VoiceStatus::Listening => ("Listening", theme::tone(READY)),
+        VoiceStatus::Detected => ("Command detected", theme::tone(READY)),
+        VoiceStatus::Unavailable => ("Unavailable", theme::warning_text()),
+        VoiceStatus::Testing => ("Testing", theme::tone(AMBER)),
+        VoiceStatus::TestPassed => ("Test passed", theme::tone(READY)),
+        VoiceStatus::TestTimedOut => ("Test timed out", theme::warning_text()),
+    }
+}
+
+fn voice_device(ui: &mut egui::Ui, devices: &[(String, String)], selected: &mut Option<String>) {
+    let caption = match selected.as_deref() {
+        None => "Follow Windows default".to_owned(),
+        Some(id) => devices
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, label)| abbreviated(label, 37))
+            .unwrap_or_else(|| "Saved microphone unavailable".into()),
+    };
+    egui::ComboBox::from_id_salt("voice_microphone")
+        .selected_text(caption)
+        .width(control_width(ui))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(selected, None, "Follow Windows default");
+            for (id, name) in devices {
+                let response =
+                    ui.selectable_value(selected, Some(id.clone()), abbreviated(name, 44));
+                if name.chars().count() > 44 {
+                    response.on_hover_text(name);
+                }
+            }
+        });
+}
+
 fn output_device(
     ui: &mut egui::Ui,
     outputs: &[(String, String)],
@@ -1368,6 +1604,15 @@ fn stage_detected_window(draft: &mut SettingsData, title: &str, exe: &str) {
 }
 
 fn validate(settings: &SettingsData) -> Option<&'static str> {
+    let phrase = settings.voice_phrase.trim();
+    if !(3..=120).contains(&phrase.chars().count())
+        || settings.voice_phrase.chars().any(|c| c.is_control())
+    {
+        return Some("Voice clipping phrase must contain 3 to 120 non-control characters.");
+    }
+    if !(1..=100).contains(&settings.voice_sensitivity) {
+        return Some("Voice clipping sensitivity must be between 1 and 100 percent.");
+    }
     if settings.cloud_only && !settings.auto_upload {
         return Some("Google Drive-only storage requires automatic uploads.");
     }
@@ -1477,6 +1722,106 @@ mod detected_window_tests {
 mod tests {
     use super::{abbreviated, captured_hotkey, validate, AppEvent, SettingsData, SettingsView};
     use eframe::egui;
+
+    #[test]
+    fn voice_opt_in_and_edits_remain_staged_until_applied() {
+        let active = SettingsData::default();
+        assert!(!active.voice_enabled);
+        let mut view = SettingsView::default();
+        view.synchronize(&active);
+        let draft = view.draft.as_mut().unwrap();
+        draft.voice_enabled = true;
+        draft.voice_phrase = "Hey Rusty clip that".into();
+        draft.voice_sensitivity = 42;
+        draft.voice_microphone = Some("fixture-mic".into());
+        draft.clip_saved_sound = false;
+        assert!(super::voice_options_differ(draft, &active));
+        assert_eq!(view.baseline.as_ref().unwrap(), &active);
+        view.synchronize(&active);
+        assert!(view.draft.as_ref().unwrap().voice_enabled);
+        assert_eq!(view.draft.as_ref().unwrap().voice_sensitivity, 42);
+        assert!(!view.baseline.as_ref().unwrap().voice_enabled);
+        view.draft.clone_from(&view.baseline);
+        assert_eq!(view.draft.as_ref().unwrap(), &active);
+    }
+
+    #[test]
+    fn voice_test_requires_explicit_active_opt_in_and_applied_settings() {
+        let mut snapshot = super::Snapshot::default();
+        let mut draft = snapshot.settings.clone();
+        assert!(super::voice_test_block_reason(&draft, &snapshot, false, false).is_some());
+        draft.voice_enabled = true;
+        assert!(super::voice_test_block_reason(&draft, &snapshot, false, false).is_some());
+        snapshot.settings = draft.clone();
+        snapshot.voice.state = super::VoiceStatus::Listening;
+        assert!(super::voice_test_block_reason(&draft, &snapshot, false, false).is_none());
+        assert!(super::voice_test_block_reason(&draft, &snapshot, true, false).is_some());
+        assert!(super::voice_test_block_reason(&draft, &snapshot, false, true).is_some());
+        draft.voice_phrase.push('!');
+        assert!(super::voice_test_block_reason(&draft, &snapshot, false, false).is_some());
+        draft = snapshot.settings.clone();
+        draft.voice_enabled = false;
+        assert!(super::voice_test_block_reason(&draft, &snapshot, false, false).is_some());
+        draft = snapshot.settings.clone();
+        for state in [
+            super::VoiceStatus::Starting,
+            super::VoiceStatus::Unavailable,
+            super::VoiceStatus::Testing,
+        ] {
+            snapshot.voice.state = state;
+            assert!(super::voice_test_block_reason(&draft, &snapshot, false, false).is_some());
+        }
+        snapshot.voice.state = super::VoiceStatus::TestPassed;
+        assert!(super::voice_test_block_reason(&draft, &snapshot, false, false).is_none());
+    }
+
+    #[test]
+    fn voice_settings_page_is_read_only_until_interaction() {
+        let mut view = SettingsView {
+            tab: super::SettingsTab::Voice,
+            ..Default::default()
+        };
+        let snapshot = super::Snapshot::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| view.show(ui, &snapshot, &tx));
+        });
+        fn contains_text(shape: &egui::Shape, text: &str) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.job.text.contains(text),
+                egui::Shape::Vec(parts) => parts.iter().any(|shape| contains_text(shape, text)),
+                _ => false,
+            }
+        }
+        assert!(output
+            .shapes
+            .iter()
+            .any(|shape| contains_text(&shape.shape, "Enable voice clipping")));
+        assert!(
+            rx.try_recv().is_err(),
+            "opening voice settings must not start a listener, scan or test"
+        );
+        assert!(!view.draft.as_ref().unwrap().voice_enabled);
+    }
+
+    #[test]
+    fn invalid_voice_phrase_and_sensitivity_rejected_before_save() {
+        let mut draft = SettingsData::default();
+        draft.voice_phrase = "a".into();
+        assert!(validate(&draft).is_some());
+        draft.voice_phrase = "voice\nclip".into();
+        assert!(validate(&draft).is_some());
+        draft.voice_phrase = "x".repeat(121);
+        assert!(validate(&draft).is_some());
+        draft.voice_phrase = "Hey Rusty clip that".into();
+        draft.voice_sensitivity = 0;
+        assert!(validate(&draft).is_some());
+        draft.voice_sensitivity = 101;
+        assert!(validate(&draft).is_some());
+        draft.voice_sensitivity = 100;
+        assert!(validate(&draft).is_none());
+    }
 
     #[test]
     fn system_settings_renders_manual_update_entry() {

@@ -4,6 +4,8 @@
 
 RustyClip is an early-beta native Windows 10/11 x64 replay recorder written in Rust. Keep a rolling replay buffer, save the last 30 seconds with **Alt+F10**, and organize your captures in Studio. No account is needed for local recording.
 
+**Development candidate 0.11.9 (unpublished):** Settings > Voice Clipping offers opt-in, local English speech recognition. Say "Hey Rusty, clip that" when the replay buffer is ready. Test mode checks detection without saving a clip. The offline voice component uses a verified local Vosk model with a fast grammar first pass and unrestricted exact-command verification. It requires the separately provisioned, verified `VoicePack` next to the executable; base builds without that component remain functional but report voice unavailable. RustyClip does not download the component automatically or use cloud speech APIs. Physical microphone and fullscreen tests, broader accents and redistribution notices remain pending. The 0.11.8 Drive preview changes are included. Private Drive-only clips can display authenticated native Drive thumbnails or bounded local thumbnail images, without keeping a second video. See the [Drive privacy notes](docs/drive-privacy.md). The published beta instructions below remain for 0.11.7 until a release is approved.
+
 ## Download
 
 Download the **0.11.7 local-first beta** Windows ZIP (under pre-releases) from [GitHub Releases](https://github.com/ChoiceLoopLabs/RustyClip/releases), extract all files to a local SSD, verify the SHA-256 checksum, and launch **RustyClip.exe**. Development builds are not automatically published. These beta executables are unsigned; Windows SmartScreen may show a warning. Do not disable security protections or bypass a warning just to run the app.

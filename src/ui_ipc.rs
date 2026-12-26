@@ -538,6 +538,7 @@ pub struct LiveStatus {
     pub loopback_status: Option<(u32, bool)>,
     pub mic_audio_level: Option<f32>,
     pub audio_outputs: Vec<(String, String)>,
+    pub voice: crate::ui_model::VoiceInfo,
 }
 impl LiveStatus {
     pub fn remember_game(&mut self, now: Instant, game: &crate::game_detection::GameInfo) {
@@ -584,6 +585,8 @@ pub struct Bridge {
     pub live: Mutex<LiveStatus>,
     pub(crate) toggle_pending: Arc<AtomicBool>,
     pub(crate) clip_pending: Arc<AtomicBool>,
+    pub(crate) voice_event_pending: Arc<AtomicBool>,
+    pub(crate) voice_test_pending: Arc<AtomicBool>,
 }
 impl Bridge {
     pub fn new(paths: Paths) -> Result<Self> {
@@ -595,6 +598,8 @@ impl Bridge {
             live: Mutex::new(LiveStatus::default()),
             toggle_pending: Arc::new(AtomicBool::new(false)),
             clip_pending: Arc::new(AtomicBool::new(false)),
+            voice_event_pending: Arc::new(AtomicBool::new(false)),
+            voice_test_pending: Arc::new(AtomicBool::new(false)),
         })
     }
     pub fn capture_allows_auth(&self) -> bool {
@@ -951,6 +956,8 @@ mod tests {
             }),
             toggle_pending: Arc::new(AtomicBool::new(false)),
             clip_pending: Arc::new(AtomicBool::new(false)),
+            voice_event_pending: Arc::new(AtomicBool::new(false)),
+            voice_test_pending: Arc::new(AtomicBool::new(false)),
         };
         assert!(bridge.capture_allows_auth());
         bridge.toggle_pending.store(true, Ordering::Release);

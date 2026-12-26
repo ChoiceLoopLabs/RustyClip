@@ -48,6 +48,14 @@ offset_y = 0
 # desktop_audio_device = 'Stereo Mix (Realtek(R) Audio)'
 # mic_device = 'Microphone (USB Audio Device)'
 
+[voice]
+# Hands-free clipping is opt-in. The recognition input is independent of the
+# microphone included in a saved clip; the existing clip_saved_sound controls confirmation.
+enabled = false
+# microphone = 'local microphone device/token ID' # omit for the default recognition input
+phrase = "Hey Rusty, clip that."
+sensitivity = 65 # 1–100
+
 [drive]
 # Upload requires opt-in. A shared parent folder may already grant others access.
 auto_upload = false

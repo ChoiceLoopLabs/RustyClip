@@ -1,6 +1,6 @@
 //! Responsive, virtualized clip library. Thumbnail decoding never runs on the render thread.
 use super::theme;
-use crate::ui_model::{ClipRow, ClipStatus, Snapshot, UiCommand};
+use crate::ui_model::{ClipRow, ClipStatus, PreviewState, Snapshot, UiCommand};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Rect, Response, RichText, Sense, Stroke, StrokeKind,
@@ -9,6 +9,7 @@ use eframe::egui::{
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::time::{Duration, Instant};
@@ -106,6 +107,11 @@ impl Sort {
     }
 
     fn arrange(self, clips: &mut [&ClipRow]) {
+        // Lowercase once per row instead of during every title comparison.
+        if self == Self::Name {
+            clips.sort_by_cached_key(|&clip| (clip.title.to_lowercase(), clip.id.as_str()));
+            return;
+        }
         clips.sort_by(|a, b| {
             let order = match self {
                 Self::Newest => b.saved_at.cmp(&a.saved_at),
@@ -120,6 +126,125 @@ impl Sort {
     }
 }
 
+pub(super) const MAX_VISIBLE_THUMBNAILS: usize = 24;
+
+/// A cached remote thumbnail is vouched for by the service's current grant.
+/// A fresh network request additionally needs an established account session.
+#[derive(Clone, Copy)]
+pub(super) struct PreviewAccess {
+    pub cached_cloud: bool,
+    pub request_cloud: bool,
+}
+impl PreviewAccess {
+    pub(super) fn from_snapshot(snapshot: &Snapshot) -> Self {
+        let cached_cloud = snapshot.drive_profile_safe
+            && !snapshot.drive_auth_busy
+            && snapshot.state_error.is_none();
+        Self {
+            cached_cloud,
+            request_cloud: cached_cloud
+                && (snapshot.drive_preview_ready || snapshot.drive_connected),
+        }
+    }
+}
+
+fn verified_archive(clip: &ClipRow) -> bool {
+    !clip.local && matches!(clip.status, ClipStatus::Uploaded) && clip.drive_link.is_some()
+}
+
+pub(super) fn thumbnail_eligible(clip: &ClipRow, access: PreviewAccess) -> bool {
+    !clip.cloud_staging
+        && !clip.metadata_unverified
+        && (clip.local || (verified_archive(clip) && access.request_cloud))
+}
+
+pub(super) fn thumbnail_path(clip: &ClipRow, access: PreviewAccess) -> Option<&Path> {
+    if clip.cloud_staging
+        || clip.metadata_unverified
+        || matches!(
+            clip.preview_state,
+            PreviewState::Loading | PreviewState::Failed
+        )
+        || (!clip.local && !(verified_archive(clip) && access.cached_cloud))
+    {
+        return None;
+    }
+    clip.thumbnail.as_deref()
+}
+
+pub(super) fn timeline_path(clip: &ClipRow) -> Option<&Path> {
+    (clip.local && !clip.cloud_staging && !clip.metadata_unverified)
+        .then_some(clip.contact_sheet.as_deref())
+        .flatten()
+}
+
+pub(super) fn collect_visible_thumbnail(
+    visible: &mut Vec<String>,
+    clip: &ClipRow,
+    access: PreviewAccess,
+) {
+    if visible.len() < MAX_VISIBLE_THUMBNAILS
+        && thumbnail_eligible(clip, access)
+        && !visible.iter().any(|id| id == &clip.id)
+    {
+        visible.push(clip.id.clone());
+    }
+}
+
+pub(super) fn thumbnail_failed(clip: &ClipRow, cache_failed: bool) -> bool {
+    cache_failed || matches!(clip.preview_state, PreviewState::Failed)
+}
+
+pub(super) fn thumbnail_placeholder(
+    clip: &ClipRow,
+    access: PreviewAccess,
+    cache_failed: bool,
+) -> &'static str {
+    if clip.cloud_staging {
+        "Private staging"
+    } else if clip.metadata_unverified {
+        "Unverified clip"
+    } else if verified_archive(clip) && !access.cached_cloud {
+        "Connect Drive"
+    } else if thumbnail_failed(clip, cache_failed) {
+        "Preview failed"
+    } else if thumbnail_path(clip, access).is_some()
+        || thumbnail_eligible(clip, access)
+        || (access.cached_cloud
+            && verified_archive(clip)
+            && matches!(clip.preview_state, PreviewState::Loading))
+    {
+        "Loading..."
+    } else if verified_archive(clip) {
+        "Connect Drive"
+    } else {
+        "No preview"
+    }
+}
+
+fn thumbnail_hint(
+    clip: &ClipRow,
+    access: PreviewAccess,
+    cache_failed: bool,
+    texture_ready: bool,
+) -> &'static str {
+    if texture_ready {
+        if clip.local {
+            if timeline_path(clip).is_some() {
+                "Local sampled frame preview on hover; open details to play"
+            } else {
+                "Clip thumbnail"
+            }
+        } else {
+            "Drive still image; open details to watch"
+        }
+    } else if thumbnail_failed(clip, cache_failed) && thumbnail_eligible(clip, access) {
+        "Preview failed. Right-click for Retry thumbnail, or open details."
+    } else {
+        thumbnail_placeholder(clip, access, cache_failed)
+    }
+}
+
 #[derive(Default)]
 pub struct LibraryView {
     search: String,
@@ -129,9 +254,8 @@ pub struct LibraryView {
     sort: Sort,
     list: bool,
     cache: TextureCache,
+    hover_sample: Option<(String, Instant)>,
     layout_epoch: u64,
-    requested: HashMap<String, Instant>,
-    next_request: Option<Instant>,
 }
 
 impl LibraryView {
@@ -169,7 +293,9 @@ impl LibraryView {
         ui: &mut Ui,
         snapshot: &Snapshot,
         tx: &Sender<UiCommand>,
+        visible: &mut Vec<String>,
     ) -> (Option<String>, bool) {
+        let access = PreviewAccess::from_snapshot(snapshot);
         self.cache.drain(ui.ctx());
         let mut selected = None;
         let mut browse = false;
@@ -191,8 +317,6 @@ impl LibraryView {
                 });
             });
             ui.add_space(7.);
-            let now = Instant::now();
-            self.requested.retain(|_, until| *until > now);
             let mut recent: Vec<_> = snapshot.clips.iter().collect();
             Sort::Newest.arrange(&mut recent);
             if recent.is_empty() {
@@ -203,17 +327,40 @@ impl LibraryView {
             } else {
                 for clip in recent.into_iter().take(6) {
                     ui.push_id(("home", &clip.id), |ui| {
-                        if clip.local && !clip.cloud_staging && clip.thumbnail.is_none() && !self.requested.contains_key(&clip.id)
-                            && self.next_request.is_none_or(|due| now >= due) {
-                            if tx.send(UiCommand::PrepareThumbnail(clip.id.clone())).is_ok() {
-                                self.requested.insert(clip.id.clone(), now + Duration::from_secs(60));
-                            }
-                            self.next_request = Some(now + Duration::from_millis(150));
+                        let path = thumbnail_path(clip, access);
+                        let texture = self.cache.get(path, ui.ctx());
+                        let cache_failed = self.cache.failed_for(path);
+                        let ready = texture.is_some();
+                        let response = list_tile(ui, clip, texture, ui.available_width(),
+                            thumbnail_placeholder(clip, access, cache_failed));
+                        if ui.is_rect_visible(response.rect) {
+                            collect_visible_thumbnail(visible, clip, access);
                         }
-                        let texture = self.cache.get(clip.thumbnail.as_deref(), ui.ctx());
-                        if list_tile(ui, clip, texture, ui.available_width()).clicked() {
+                        if response.clicked() {
                             selected = Some(clip.id.clone());
                         }
+                        response.context_menu(|ui| {
+                            if ui.button("Open details").clicked() {
+                                selected = Some(clip.id.clone());
+                                ui.close();
+                            }
+                            if clip.local && ui.button("Play local file").clicked() {
+                                send(tx, UiCommand::PlayClip(clip.id.clone()));
+                                ui.close();
+                            } else if !clip.local && clip.drive_link.is_some()
+                                && ui.button("Watch in Drive").clicked()
+                            {
+                                send(tx, UiCommand::OpenClipDrive(clip.id.clone()));
+                                ui.close();
+                            }
+                            if thumbnail_failed(clip, cache_failed) && thumbnail_eligible(clip, access)
+                                && ui.button("Retry thumbnail").clicked()
+                            {
+                                self.retry_thumbnail(clip, tx);
+                                ui.close();
+                            }
+                        });
+                        response.on_hover_text(thumbnail_hint(clip, access, cache_failed, ready));
                     });
                     ui.add_space(6.);
                 }
@@ -326,10 +473,10 @@ impl LibraryView {
         ui: &mut Ui,
         snapshot: &Snapshot,
         tx: &Sender<UiCommand>,
+        visible_ids: &mut Vec<String>,
     ) -> Option<String> {
+        let access = PreviewAccess::from_snapshot(snapshot);
         self.cache.drain(ui.ctx());
-        let now = Instant::now();
-        self.requested.retain(|_, retry| *retry > now);
         let mut games = std::collections::BTreeMap::new();
         for clip in &snapshot.clips {
             games
@@ -437,6 +584,7 @@ impl LibraryView {
         }
 
         let mut picked = None;
+        let mut hovered_grid = false;
         let width = (ui.available_width() - 13.0).max(1.0);
         let columns = if self.list {
             1
@@ -480,33 +628,29 @@ impl LibraryView {
                         ui.spacing_mut().item_spacing.x = GAP;
                         for clip in &clips[range.clone()] {
                             ui.push_id(&clip.id, |ui| {
-                                if clip.local
-                                    && !clip.cloud_staging
-                                    && clip.thumbnail.is_none()
-                                    && !self.requested.contains_key(&clip.id)
-                                {
-                                    let due = self.next_request.unwrap_or(now);
-                                    if now >= due {
-                                        if tx
-                                            .send(UiCommand::PrepareThumbnail(clip.id.clone()))
-                                            .is_ok()
-                                        {
-                                            self.requested.insert(
-                                                clip.id.clone(),
-                                                now + Duration::from_secs(60),
-                                            );
-                                        }
-                                        self.next_request = Some(now + Duration::from_millis(150));
-                                    } else {
-                                        ui.ctx().request_repaint_after(due - now);
-                                    }
-                                }
-                                let tex = self.cache.get(clip.thumbnail.as_deref(), ui.ctx());
+                                let path = thumbnail_path(clip, access);
+                                let tex = self.cache.get(path, ui.ctx());
+                                let cache_failed = self.cache.failed_for(path);
+                                let ready = tex.is_some();
+                                let fallback = thumbnail_placeholder(clip, access, cache_failed);
                                 let response = if self.list {
-                                    list_tile(ui, clip, tex, tile_width)
+                                    list_tile(ui, clip, tex, tile_width, fallback)
                                 } else {
-                                    grid_tile(ui, clip, tex, tile_width, photo_height)
+                                    grid_tile(
+                                        ui,
+                                        clip,
+                                        tex,
+                                        tile_width,
+                                        photo_height,
+                                        fallback,
+                                        &mut self.cache,
+                                        &mut self.hover_sample,
+                                    )
                                 };
+                                hovered_grid |= !self.list && response.hovered();
+                                if ui.is_rect_visible(response.rect) {
+                                    collect_visible_thumbnail(visible_ids, clip, access);
+                                }
                                 if response.clicked() {
                                     picked = Some(clip.id.clone());
                                 }
@@ -519,6 +663,20 @@ impl LibraryView {
                                         send(tx, UiCommand::PlayClip(clip.id.clone()));
                                         ui.close();
                                     }
+                                    if !clip.local
+                                        && clip.drive_link.is_some()
+                                        && ui.button("Watch in Drive").clicked()
+                                    {
+                                        send(tx, UiCommand::OpenClipDrive(clip.id.clone()));
+                                        ui.close();
+                                    }
+                                    if thumbnail_failed(clip, cache_failed)
+                                        && thumbnail_eligible(clip, access)
+                                        && ui.button("Retry thumbnail").clicked()
+                                    {
+                                        self.retry_thumbnail(clip, tx);
+                                        ui.close();
+                                    }
                                     if clip.drive_link.is_some()
                                         && ui.button("Copy Drive link").clicked()
                                     {
@@ -527,29 +685,63 @@ impl LibraryView {
                                     }
                                 });
                                 response.on_hover_text(format!(
-                                    "{} · {}",
+                                    "{} · {}\n{}",
                                     clip.title,
-                                    status_display(clip).0
+                                    status_display(clip).0,
+                                    thumbnail_hint(clip, access, cache_failed, ready)
                                 ));
                             });
                         }
                     });
                 }
             });
+        if !hovered_grid {
+            self.hover_sample = None;
+        }
         picked
+    }
+
+    fn retry_thumbnail(&mut self, clip: &ClipRow, tx: &Sender<UiCommand>) {
+        if tx.send(UiCommand::RetryThumbnail(clip.id.clone())).is_ok() {
+            if let Some(path) = clip.thumbnail.as_deref() {
+                self.cache.invalidate(path);
+            }
+        }
+    }
+
+    pub(super) fn clear_previews(&mut self) {
+        self.cache = TextureCache::default();
+        self.hover_sample = None;
+    }
+
+    pub(super) fn retain_preview_paths(&mut self, allowed: &HashSet<&Path>) {
+        self.cache.retain_paths(allowed);
     }
 }
 
-fn day_label(raw: i64) -> String {
+fn local_stamp(raw: i64) -> Option<DateTime<Local>> {
     let stamp = if raw.unsigned_abs() > 99_999_999_999 {
         DateTime::<Utc>::from_timestamp_millis(raw)
     } else {
         DateTime::<Utc>::from_timestamp(raw, 0)
     };
+    stamp.map(|x| x.with_timezone(&Local))
+}
+
+// The offset is evaluated for this exact instant, including DST. Use floor
+// local seconds/day rather than date_naive(), which can panic when a valid
+// extreme UTC timestamp crosses Chrono's supported naive-date boundary.
+fn local_day_key<Tz: chrono::TimeZone>(stamp: &DateTime<Tz>) -> i64 {
+    let offset = chrono::Offset::fix(stamp.offset()).local_minus_utc();
+    (stamp.timestamp() + i64::from(offset)).div_euclid(86_400)
+}
+
+fn format_day(stamp: Option<DateTime<Local>>) -> String {
     stamp
-        .map(|x| x.with_timezone(&Local).format("%A, %b %-d, %Y").to_string())
+        .map(|x| x.format("%A, %b %-d, %Y").to_string())
         .unwrap_or_else(|| "Date unavailable".into())
 }
+
 /// Keep day boundaries intact; sorting by other properties preserves exact requested order.
 fn library_rows(
     clips: &[&ClipRow],
@@ -557,18 +749,33 @@ fn library_rows(
     grouped: bool,
 ) -> Vec<(std::ops::Range<usize>, Option<String>)> {
     let columns = columns.max(1);
+    if !grouped {
+        return (0..clips.len())
+            .step_by(columns)
+            .map(|start| (start..(start + columns).min(clips.len()), None))
+            .collect();
+    }
+    let mut dates = clips
+        .iter()
+        .map(|clip| {
+            let stamp = local_stamp(clip.saved_at);
+            let key = stamp.as_ref().map(local_day_key);
+            (key, stamp)
+        })
+        .peekable();
     let mut rows = Vec::new();
+    let mut previous_key = None;
     let mut start = 0;
-    while start < clips.len() {
-        let day = grouped.then(|| day_label(clips[start].saved_at));
-        let mut end = (start + columns).min(clips.len());
-        if let Some(ref d) = day {
-            if let Some(next) = (start + 1..end).find(|i| day_label(clips[*i].saved_at) != *d) {
-                end = next;
-            }
+    while let Some((key, stamp)) = dates.next() {
+        let limit = (start + columns).min(clips.len());
+        let mut end = start + 1;
+        while end < limit && dates.peek().is_some_and(|(next, _)| *next == key) {
+            dates.next();
+            end += 1;
         }
-        let heading = day.filter(|d| start == 0 || day_label(clips[start - 1].saved_at) != *d);
+        let heading = (previous_key != Some(key)).then(|| format_day(stamp));
         rows.push((start..end, heading));
+        previous_key = Some(key);
         start = end;
     }
     rows
@@ -618,12 +825,30 @@ fn empty_state(ui: &mut Ui, empty: bool) {
         });
 }
 
+// A small sampled hover preview reuses the already generated local five-frame
+// timeline strip. No remote download, ffmpeg spawn, audio, or video decoding
+// occurs on hover. Motion/performance preferences disable it.
+const HOVER_DWELL: Duration = Duration::from_millis(350);
+const HOVER_FRAME: Duration = Duration::from_millis(550);
+
+fn sampled_hover_uv(elapsed: Duration) -> Option<Rect> {
+    let elapsed = elapsed.checked_sub(HOVER_DWELL)?;
+    let index = (elapsed.as_millis() / HOVER_FRAME.as_millis() % 5) as f32;
+    Some(Rect::from_min_max(
+        pos2(index / 5.0, 0.0),
+        pos2((index + 1.0) / 5.0, 1.0),
+    ))
+}
+
 fn grid_tile(
     ui: &mut Ui,
     clip: &ClipRow,
     texture: Option<TextureHandle>,
     width: f32,
     photo_height: f32,
+    fallback: &str,
+    cache: &mut TextureCache,
+    hover: &mut Option<(String, Instant)>,
 ) -> Response {
     let (outer, response) = tile(ui, clip, vec2(width, photo_height + 65.));
     let painter = ui.painter_at(outer);
@@ -631,7 +856,37 @@ fn grid_tile(
         outer.min + vec2(1., 1.),
         vec2((width - 2.).max(1.), photo_height - 1.),
     );
-    paint_texture(&painter, image, texture.as_ref(), full_uv(), "No preview");
+    let mut sample = None;
+    let mut uv = full_uv();
+    if response.hovered() && !theme::appearance().reduced_motion {
+        if let Some(strip) = timeline_path(clip) {
+            if hover.as_ref().is_none_or(|(id, _)| id != &clip.id) {
+                *hover = Some((clip.id.clone(), Instant::now()));
+            }
+            if let Some((_, since)) = hover {
+                let elapsed = since.elapsed();
+                if let Some(frame_uv) = sampled_hover_uv(elapsed) {
+                    sample = cache
+                        .get(Some(strip), ui.ctx())
+                        .filter(|tex| tex.size() == [1280, 144]);
+                    if sample.is_some() {
+                        uv = frame_uv;
+                        ui.ctx().request_repaint_after(HOVER_FRAME);
+                    }
+                } else {
+                    ui.ctx()
+                        .request_repaint_after(HOVER_DWELL.saturating_sub(elapsed));
+                }
+            }
+        }
+    }
+    paint_texture(
+        &painter,
+        image,
+        sample.as_ref().or(texture.as_ref()),
+        uv,
+        fallback,
+    );
     let duration = duration_label(clip.duration_ms);
     let badge = Rect::from_min_size(pos2(image.max.x - 48., image.max.y - 20.), vec2(43., 16.));
     painter.rect_filled(badge, 4, Color32::from_black_alpha(205));
@@ -697,14 +952,20 @@ fn grid_tile(
     response
 }
 
-fn list_tile(ui: &mut Ui, clip: &ClipRow, texture: Option<TextureHandle>, width: f32) -> Response {
+fn list_tile(
+    ui: &mut Ui,
+    clip: &ClipRow,
+    texture: Option<TextureHandle>,
+    width: f32,
+    fallback: &str,
+) -> Response {
     let (outer, response) = tile(ui, clip, vec2(width, ROW_HEIGHT));
     let painter = ui.painter_at(outer);
     let image = Rect::from_min_size(
         outer.min + vec2(8.0, 8.0),
         vec2(106.0_f32.min(width * 0.32), 60.0),
     );
-    paint_texture(&painter, image, texture.as_ref(), full_uv(), "No preview");
+    paint_texture(&painter, image, texture.as_ref(), full_uv(), fallback);
     let left = image.max.x + 12.0;
     let (status, color) = status_display(clip);
     let right_space = if width >= 480.0 { 125.0 } else { 18.0 };
@@ -974,7 +1235,7 @@ pub(super) fn paint_texture(
             painter.image(texture.id(), image, uv, Color32::WHITE);
         }
     } else {
-        painter.text(
+        painter.with_clip_rect(rect).text(
             rect.center(),
             Align2::CENTER_CENTER,
             fallback,
@@ -987,7 +1248,7 @@ pub(super) fn paint_texture(
 #[derive(Default)]
 pub(super) struct TextureCache {
     worker: Option<(SyncSender<DecodeJob>, Receiver<Decoded>)>,
-    pending: HashSet<PathBuf>,
+    pending: HashMap<PathBuf, u64>,
     textures: HashMap<PathBuf, (TextureHandle, u64)>,
     failed: HashMap<PathBuf, Instant>,
     tick: u64,
@@ -996,11 +1257,13 @@ pub(super) struct TextureCache {
 
 struct DecodeJob {
     path: PathBuf,
+    generation: u64,
     repaint: egui::Context,
 }
 
 struct Decoded {
     path: PathBuf,
+    generation: u64,
     image: Option<egui::ColorImage>,
 }
 
@@ -1022,6 +1285,11 @@ impl TextureCache {
                     break;
                 }
             };
+            // An old decode may finish after a retry/invalidation. Never install
+            // it into a newer ready generation of the same cache pathname.
+            if self.pending.get(&decoded.path) != Some(&decoded.generation) {
+                continue;
+            }
             self.pending.remove(&decoded.path);
             if let Some(image) = decoded.image {
                 let bytes = image.pixels.len().saturating_mul(4);
@@ -1070,7 +1338,7 @@ impl TextureCache {
             *stamp = self.tick;
             return Some(texture.clone());
         }
-        if self.pending.contains(path) || self.failed.contains_key(path) {
+        if self.pending.contains_key(path) || self.failed.contains_key(path) {
             return None;
         }
         if self.worker.is_none() {
@@ -1081,13 +1349,45 @@ impl TextureCache {
         if jobs
             .try_send(DecodeJob {
                 path: path.clone(),
+                generation: self.tick,
                 repaint: ctx.clone(),
             })
             .is_ok()
         {
-            self.pending.insert(path);
+            self.pending.insert(path, self.tick);
         }
         None
+    }
+
+    pub(super) fn failed_for(&self, path: Option<&Path>) -> bool {
+        path.is_some_and(|path| self.failed.contains_key(path))
+    }
+
+    pub(super) fn invalidate(&mut self, path: &Path) {
+        self.pending.remove(path);
+        self.failed.remove(path);
+        if let Some((texture, _)) = self.textures.remove(path) {
+            let [w, h] = texture.size();
+            self.texture_bytes = self
+                .texture_bytes
+                .saturating_sub(w.saturating_mul(h).saturating_mul(4));
+        }
+    }
+
+    pub(super) fn retain_paths(&mut self, allowed: &HashSet<&Path>) {
+        self.pending
+            .retain(|path, _| allowed.contains(path.as_path()));
+        self.failed
+            .retain(|path, _| allowed.contains(path.as_path()));
+        let stale: Vec<_> = self
+            .textures
+            .keys()
+            .filter(|path| !allowed.contains(path.as_path()))
+            .cloned()
+            .collect();
+        for path in stale {
+            self.invalidate(&path);
+        }
     }
 }
 
@@ -1102,6 +1402,7 @@ fn start_decode_worker() -> Option<(SyncSender<DecodeJob>, Receiver<Decoded>)> {
                 if write
                     .send(Decoded {
                         path: job.path,
+                        generation: job.generation,
                         image,
                     })
                     .is_err()
@@ -1122,7 +1423,10 @@ fn decode_thumbnail(path: &Path) -> Option<egui::ColorImage> {
     }
     let metadata = path.symlink_metadata().ok()?;
     const MAX_BYTES: u64 = 5 * 1024 * 1024;
-    if !metadata.file_type().is_file() || metadata.len() > MAX_BYTES {
+    if !metadata.file_type().is_file()
+        || metadata.file_attributes() & 0x400 != 0
+        || metadata.len() > MAX_BYTES
+    {
         return None;
     }
     let mut data = Vec::new();
@@ -1153,13 +1457,120 @@ fn decode_thumbnail(path: &Path) -> Option<egui::ColorImage> {
 mod tests {
     use super::*;
     #[test]
+    fn visible_thumbnail_requests_are_bounded_and_authorized() {
+        let access = PreviewAccess {
+            cached_cloud: true,
+            request_cloud: true,
+        };
+        let local = ClipRow {
+            id: "local.mp4".into(),
+            local: true,
+            ..Default::default()
+        };
+        let cloud = ClipRow {
+            id: "archive.mp4".into(),
+            status: ClipStatus::Uploaded,
+            drive_link: Some("private-receipt".into()),
+            thumbnail: Some(PathBuf::from("archive.png")),
+            ..Default::default()
+        };
+        let offline = PreviewAccess {
+            cached_cloud: true,
+            request_cloud: false,
+        };
+        let signed_out = PreviewAccess {
+            cached_cloud: false,
+            request_cloud: false,
+        };
+        let mut visible = Vec::new();
+        collect_visible_thumbnail(&mut visible, &local, offline);
+        collect_visible_thumbnail(&mut visible, &local, access);
+        collect_visible_thumbnail(&mut visible, &cloud, offline);
+        collect_visible_thumbnail(&mut visible, &cloud, access);
+        assert_eq!(visible, ["local.mp4", "archive.mp4"]);
+        assert!(thumbnail_path(&cloud, offline).is_some());
+        assert!(thumbnail_path(&cloud, signed_out).is_none());
+        let staging = ClipRow {
+            cloud_staging: true,
+            ..local.clone()
+        };
+        let conflict = ClipRow {
+            metadata_unverified: true,
+            ..cloud.clone()
+        };
+        collect_visible_thumbnail(&mut visible, &staging, access);
+        collect_visible_thumbnail(&mut visible, &conflict, access);
+        assert_eq!(visible.len(), 2);
+        for id in 0..100 {
+            let clip = ClipRow {
+                id: format!("clip_{id}.mp4"),
+                ..local.clone()
+            };
+            collect_visible_thumbnail(&mut visible, &clip, access);
+        }
+        assert_eq!(visible.len(), MAX_VISIBLE_THUMBNAILS);
+        let failed = ClipRow {
+            preview_state: PreviewState::Failed,
+            ..cloud.clone()
+        };
+        assert_eq!(
+            thumbnail_placeholder(&failed, access, false),
+            "Preview failed"
+        );
+        assert!(thumbnail_path(&failed, access).is_none());
+        assert_eq!(
+            thumbnail_placeholder(&cloud, signed_out, false),
+            "Connect Drive"
+        );
+        let loading = ClipRow {
+            preview_state: PreviewState::Loading,
+            ..cloud
+        };
+        assert_eq!(thumbnail_placeholder(&loading, access, false), "Loading...");
+        assert!(thumbnail_path(&loading, access).is_none());
+    }
+
+    #[test]
+    fn stale_decode_result_cannot_poison_new_generation() {
+        let mut cache = TextureCache::default();
+        let path = PathBuf::from("archive.png");
+        let (jobs, _incoming) = mpsc::sync_channel::<DecodeJob>(1);
+        let (results, ready) = mpsc::channel::<Decoded>();
+        cache.worker = Some((jobs, ready));
+        cache.pending.insert(path.clone(), 1);
+        cache.invalidate(&path);
+        cache.pending.insert(path.clone(), 2);
+        results
+            .send(Decoded {
+                path: path.clone(),
+                generation: 1,
+                image: None,
+            })
+            .unwrap();
+        cache.drain(&egui::Context::default());
+        assert_eq!(cache.pending.get(&path), Some(&2));
+        assert!(!cache.failed.contains_key(&path));
+        cache.retain_paths(&HashSet::new());
+        results
+            .send(Decoded {
+                path: path.clone(),
+                generation: 2,
+                image: None,
+            })
+            .unwrap();
+        cache.drain(&egui::Context::default());
+        assert!(!cache.pending.contains_key(&path));
+        assert!(!cache.failed.contains_key(&path));
+    }
+
+    #[test]
     fn decoder_disconnect_releases_pending_paths() {
         let mut cache = TextureCache::default();
         let (jobs, _incoming) = mpsc::sync_channel::<DecodeJob>(1);
         let (results, ready) = mpsc::channel::<Decoded>();
         drop(results);
         cache.worker = Some((jobs, ready));
-        cache.pending.insert(PathBuf::from("pending.png"));
+        cache.pending.insert(PathBuf::from("pending.png"), 1);
         cache.drain(&egui::Context::default());
         assert!(cache.pending.is_empty());
         assert!(cache.worker.is_none());
@@ -1187,6 +1598,207 @@ mod tests {
         assert!(grouped.iter().all(|(_, d)| d.is_some()));
         assert_eq!(library_rows(&clips, 4, false), vec![(0..3, None)]);
         assert_eq!(library_rows(&clips, 1, true).len(), 3);
+    }
+
+    #[test]
+    fn cached_title_sort_preserves_unicode_case_and_stable_ties() {
+        let make_clip = |id: &str, title: &str| ClipRow {
+            id: id.into(),
+            title: title.into(),
+            ..ClipRow::default()
+        };
+        let rows = [
+            make_clip("b", "Title"),
+            make_clip("a", "TITLE"),
+            make_clip("same", "\u{0130}"),
+            make_clip("same", "i\u{0307}"),
+            make_clip("z", "\u{03A9}mega"),
+            make_clip("y", "\u{03C9}mega"),
+            make_clip("c", "title"),
+            make_clip("d", "Stra\u{00DF}e"),
+            make_clip("e", "STRA\u{1E9E}E"),
+        ];
+        let mut baseline: Vec<_> = rows.iter().collect();
+        let mut actual = baseline.clone();
+        baseline.sort_by(|a, b| {
+            a.title
+                .to_lowercase()
+                .cmp(&b.title.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Sort::Name.arrange(&mut actual);
+        assert!(baseline
+            .iter()
+            .zip(actual)
+            .all(|(a, b)| std::ptr::eq(*a, b)));
+    }
+
+    #[test]
+    fn grouping_preserves_exact_local_date_labels_and_column_boundaries() {
+        fn reference_day_label(raw: i64) -> String {
+            let stamp = if raw.unsigned_abs() > 99_999_999_999 {
+                DateTime::<Utc>::from_timestamp_millis(raw)
+            } else {
+                DateTime::<Utc>::from_timestamp(raw, 0)
+            };
+            stamp
+                .map(|x| x.with_timezone(&Local).format("%A, %b %-d, %Y").to_string())
+                .unwrap_or_else(|| "Date unavailable".into())
+        }
+        /// Keep day boundaries intact; sorting by other properties preserves exact requested order.
+        fn reference_library_rows(
+            clips: &[&ClipRow],
+            columns: usize,
+            grouped: bool,
+        ) -> Vec<(std::ops::Range<usize>, Option<String>)> {
+            let columns = columns.max(1);
+            let mut rows = Vec::new();
+            let mut start = 0;
+            while start < clips.len() {
+                let day = grouped.then(|| reference_day_label(clips[start].saved_at));
+                let mut end = (start + columns).min(clips.len());
+                if let Some(ref d) = day {
+                    if let Some(next) =
+                        (start + 1..end).find(|i| reference_day_label(clips[*i].saved_at) != *d)
+                    {
+                        end = next;
+                    }
+                }
+                let heading = day
+                    .filter(|d| start == 0 || reference_day_label(clips[start - 1].saved_at) != *d);
+                rows.push((start..end, heading));
+                start = end;
+            }
+            rows
+        }
+
+        fn grouping_fixture() {
+            // Includes date boundaries, seconds vs millis threshold, invalid timestamps,
+            // UTC extrema, historical negatives, DST around European transitions, and
+            // repeated dates spanning more than one visual row.
+            let values = [
+                1_700_000_000,
+                1_700_000_001,
+                1_700_000_002,
+                1_700_000_003,
+                1_700_000_004,
+                1_700_000_005,
+                1_700_000_006,
+                1_700_000_007,
+                1_699_827_200,
+                -1,
+                -1000,
+                -86_400,
+                -86_401,
+                0,
+                1000,
+                99_999_999_999,
+                100_000_000_000,
+                -99_999_999_999,
+                -100_000_000_000,
+                1_711_846_799,
+                1_711_846_800,
+                1_711_846_801,
+                1_729_990_799_000,
+                1_729_990_800_000,
+                1_729_990_801_000,
+                DateTime::<Utc>::MIN_UTC.timestamp_millis(),
+                DateTime::<Utc>::MAX_UTC.timestamp_millis(),
+                i64::MAX,
+                i64::MIN,
+                i64::MAX,
+                i64::MIN,
+                -86_400,
+                0,
+            ];
+            let rows: Vec<_> = values
+                .into_iter()
+                .map(|saved_at| ClipRow {
+                    saved_at,
+                    ..ClipRow::default()
+                })
+                .collect();
+            let mut clips: Vec<_> = rows.iter().collect();
+            for columns in 0..=8 {
+                for grouped in [false, true] {
+                    assert_eq!(
+                        library_rows(&clips, columns, grouped),
+                        reference_library_rows(&clips, columns, grouped)
+                    );
+                    assert_eq!(library_rows(&[], columns, grouped), Vec::new());
+                }
+            }
+            clips.reverse();
+            for columns in 0..=8 {
+                for grouped in [false, true] {
+                    assert_eq!(
+                        library_rows(&clips, columns, grouped),
+                        reference_library_rows(&clips, columns, grouped)
+                    );
+                }
+            }
+
+            // Verify midnight offset math with explicit independent fixed-offset values
+            // (including positive/negative half-hour offsets, DST-sized changes, UTC extremes).
+            for seconds in [-43_200, -12_600, 0, 3_600, 7_200, 19_800, 50_400] {
+                let offset = chrono::FixedOffset::east_opt(seconds).unwrap();
+                for raw in [
+                    -86_401,
+                    -86_400,
+                    -1,
+                    0,
+                    1,
+                    86_399,
+                    86_400,
+                    1_711_846_799,
+                    1_711_846_800,
+                    DateTime::<Utc>::MIN_UTC.timestamp(),
+                    DateTime::<Utc>::MAX_UTC.timestamp(),
+                ] {
+                    let instant = DateTime::<Utc>::from_timestamp(raw, 0)
+                        .unwrap()
+                        .with_timezone(&offset);
+                    let key = local_day_key(&instant);
+                    // Shifted timestamp in UTC is representable except at Chrono's last/first day.
+                    let expected = DateTime::<Utc>::from_timestamp(key * 86_400, 0);
+                    if let Some(expected) = expected {
+                        assert_eq!(
+                            instant.format("%A, %b %-d, %Y").to_string(),
+                            expected.format("%A, %b %-d, %Y").to_string()
+                        );
+                    }
+                }
+                // Equivalent local labels across two nearby timestamps are equal keys.
+                let a = DateTime::<Utc>::from_timestamp(-86_401, 0)
+                    .unwrap()
+                    .with_timezone(&offset);
+                let b = DateTime::<Utc>::from_timestamp(-86_400, 0)
+                    .unwrap()
+                    .with_timezone(&offset);
+                assert_eq!(
+                    local_day_key(&a) == local_day_key(&b),
+                    a.format("%A, %b %-d, %Y").to_string()
+                        == b.format("%A, %b %-d, %Y").to_string()
+                );
+            }
+        }
+
+        grouping_fixture();
+    }
+
+    #[test]
+    fn cached_hover_samples_are_delayed_bounded_and_loop() {
+        assert!(sampled_hover_uv(Duration::from_millis(349)).is_none());
+        for i in 0..5 {
+            let at = HOVER_DWELL + HOVER_FRAME * i;
+            let uv = sampled_hover_uv(at).unwrap();
+            assert!((uv.min.x - i as f32 / 5.0).abs() < 0.001);
+            assert!((uv.max.x - (i + 1) as f32 / 5.0).abs() < 0.001);
+        }
+        assert_eq!(
+            sampled_hover_uv(HOVER_DWELL + HOVER_FRAME * 5),
+            sampled_hover_uv(HOVER_DWELL)
+        );
     }
 
     #[test]

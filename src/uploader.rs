@@ -27,6 +27,14 @@ const TOKEN: &str = "https://oauth2.googleapis.com/token";
 const CHUNK: u64 = 8 * 1024 * 1024;
 const MAX_ATTEMPTS: u32 = 6;
 const FILE_FIELDS: &str = "id,parents,trashed,size,webViewLink,sha256Checksum,mimeType";
+
+const THUMBNAIL_FIELDS: &str = "id,mimeType,trashed,hasThumbnail,thumbnailLink";
+const MAX_THUMBNAIL_METADATA: usize = 64 * 1024;
+// Drive documents a 2 MB limit for provided thumbnail images. Use the same
+// conservative bound for fetched images, and bound total metadata + image time.
+const MAX_THUMBNAIL_BYTES: usize = 2_000_000;
+const THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(30);
+
 static TOKEN_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Clone)]
@@ -95,6 +103,16 @@ struct DriveFile {
     web_view_link: Option<String>,
     sha256_checksum: Option<String>,
     mime_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VideoThumbnailMetadata {
+    id: String,
+    mime_type: String,
+    trashed: bool,
+    has_thumbnail: bool,
+    thumbnail_link: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -656,6 +674,185 @@ impl DriveClient {
         ))
     }
 
+    // Only the already verified active grant may retrieve private thumbnails or
+    // update a newly uploaded video's metadata. No interactive consent here.
+    fn thumbnail_session(&self) -> Result<uuid::Uuid> {
+        let expected = self
+            .0
+            .bound_session
+            .context("Drive thumbnail access requires a verified authorization grant.")?;
+        ensure!(
+            self.session_id()? == Some(expected),
+            "Google Drive authorization changed; thumbnail access was refused."
+        );
+        Ok(expected)
+    }
+
+    async fn video_thumbnail_metadata(&self, file_id: &str) -> Result<VideoThumbnailMetadata> {
+        ensure!(valid_id(file_id), "Invalid Google Drive file ID.");
+        self.thumbnail_session()?;
+        let response = self
+            .authorized(
+                self.request(reqwest::Method::GET, &format!("files/{file_id}"))
+                    .query(&[("fields", THUMBNAIL_FIELDS), ("supportsAllDrives", "true")])
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .header(header::ACCEPT, "application/json"),
+            )
+            .await?;
+        decode_video_thumbnail_metadata(response, file_id).await
+    }
+
+    /// Read a short-lived Drive-native thumbnail, not video media. The caller
+    /// must bind its DriveClient to the verified clip owner's current grant.
+    /// Google documents that private thumbnailLink URLs require credentials:
+    /// https://developers.google.com/workspace/drive/api/guides/file-metadata
+    /// The URL is held only in this operation and never returned, stored or logged.
+    pub async fn fetch_video_thumbnail(&self, file_id: &str) -> Result<Option<Vec<u8>>> {
+        ensure!(valid_id(file_id), "Invalid Google Drive file ID.");
+        self.thumbnail_session()?;
+        timeout(THUMBNAIL_TIMEOUT, self.fetch_video_thumbnail_inner(file_id))
+            .await
+            .context("Google Drive thumbnail request timed out.")?
+    }
+
+    async fn fetch_video_thumbnail_inner(&self, file_id: &str) -> Result<Option<Vec<u8>>> {
+        for attempt in 0..2 {
+            let metadata = self.video_thumbnail_metadata(file_id).await?;
+            self.thumbnail_session()?;
+            if !metadata.has_thumbnail {
+                return Ok(None);
+            }
+            // hasThumbnail may be true even if this app cannot fetch its
+            // thumbnailLink. Don't try a guessed URL or media download.
+            let Some(link) = metadata.thumbnail_link else {
+                return Ok(None);
+            };
+            let url = validate_thumbnail_url(&link, file_id)?;
+            let response = self.fetch_thumbnail_response(url, file_id).await?;
+            let status = response.status();
+            if matches!(
+                status,
+                StatusCode::NOT_FOUND | StatusCode::GONE | StatusCode::FORBIDDEN
+            ) && attempt == 0
+            {
+                // A stale signed thumbnail can expire. Re-read file metadata;
+                // do not reuse the previous URL or broaden allowed origins.
+                continue;
+            }
+            if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+                self.thumbnail_session()?;
+                return Ok(None);
+            }
+            let response = checked(response, "read the thumbnail")?;
+            let format = thumbnail_response_format(&response)?;
+            let bytes = read_thumbnail_response(response, MAX_THUMBNAIL_BYTES).await?;
+            let bytes = tokio::task::spawn_blocking(move || -> Result<_> {
+                validate_thumbnail_image(&bytes, format, 1)?;
+                Ok(bytes)
+            })
+            .await
+            .context("Thumbnail image worker failed.")??;
+            self.thumbnail_session()?;
+            return Ok(Some(bytes));
+        }
+        // The loop always returns on its final iteration.
+        Ok(None)
+    }
+
+    async fn fetch_thumbnail_response(&self, mut url: Url, file_id: &str) -> Result<Response> {
+        // reqwest never follows redirects automatically. A provider URL may
+        // legitimately redirect to another approved Google thumbnail endpoint;
+        // every hop is explicitly checked before any bearer can be sent.
+        for hop in 0..=1 {
+            self.thumbnail_session()?;
+            let validated = validate_thumbnail_url(url.as_str(), file_id)?;
+            #[cfg(test)]
+            let validated = if let Some(origin) = &self.0.test_origin {
+                let mut local = origin.clone();
+                local.set_path(validated.path());
+                local.set_query(validated.query());
+                local
+            } else {
+                validated
+            };
+            let response = self
+                .authorized(
+                    self.0
+                        .http
+                        .get(validated)
+                        .header(header::ACCEPT, "image/jpeg, image/png")
+                        .header(header::CACHE_CONTROL, "no-cache"),
+                )
+                .await
+                .map_err(|_| {
+                    anyhow!(
+                        "Google Drive could not fetch the thumbnail with the active authorization."
+                    )
+                })?;
+            if !response.status().is_redirection() {
+                return Ok(response);
+            }
+            ensure!(hop == 0, "Google Drive thumbnail redirect limit exceeded.");
+            let next = response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .context("Google Drive returned an invalid thumbnail redirect.")?;
+            url = validate_thumbnail_url(next, file_id)?;
+        }
+        bail!("Google Drive thumbnail redirect limit exceeded.")
+    }
+
+    /// Best-effort thumbnail hint for a newly successfully verified upload ONLY.
+    /// Do not call as a migration or for arbitrary remote files. Native Drive
+    /// thumbnails take precedence over a hint, per Google's file metadata guide.
+    /// This PATCH changes only the same file's contentHints.thumbnail fields;
+    /// it never sends video media, permissions, a second file or a new revision.
+    pub async fn ensure_video_thumbnail_hint(&self, file_id: &str, jpeg: &[u8]) -> Result<()> {
+        ensure!(valid_id(file_id), "Invalid Google Drive file ID.");
+        self.thumbnail_session()?;
+        timeout(
+            THUMBNAIL_TIMEOUT,
+            self.ensure_video_thumbnail_hint_inner(file_id, jpeg),
+        )
+        .await
+        .context("Google Drive thumbnail metadata request timed out.")?
+    }
+
+    async fn ensure_video_thumbnail_hint_inner(&self, file_id: &str, jpeg: &[u8]) -> Result<()> {
+        use base64::{engine::general_purpose::URL_SAFE, Engine as _};
+        let metadata = self.video_thumbnail_metadata(file_id).await?;
+        self.thumbnail_session()?;
+        if metadata.has_thumbnail {
+            // Preserve a native thumbnail or a prior hint. Do not patch twice.
+            return Ok(());
+        }
+        // Drive requires 220px minimum width and an image of at most 2 MB.
+        validate_thumbnail_image(jpeg, image::ImageFormat::Jpeg, 220)?;
+        self.thumbnail_session()?;
+        let response = self
+            .authorized(
+                self.request(reqwest::Method::PATCH, &format!("files/{file_id}"))
+                    .query(&[("fields", THUMBNAIL_FIELDS), ("supportsAllDrives", "true")])
+                    .header(header::ACCEPT, "application/json")
+                    .json(&json!({
+                        "contentHints": {
+                            "thumbnail": {
+                                "image": URL_SAFE.encode(jpeg),
+                                "mimeType": "image/jpeg"
+                            }
+                        }
+                    })),
+            )
+            .await
+            .map_err(|_| anyhow!("Google Drive could not update the thumbnail hint with the active authorization."))?;
+        // Check the returned exact identity. Successful PATCH doesn't promise
+        // that Drive has already rendered the thumbnail; fetch later from fresh metadata.
+        let _ = decode_video_thumbnail_metadata(response, file_id).await?;
+        self.thumbnail_session()?;
+        Ok(())
+    }
+
     async fn resolved_parent(&self, folder: &str) -> Result<String> {
         if folder != "root" {
             return Ok(folder.to_owned());
@@ -1108,6 +1305,185 @@ pub(crate) fn checked(response: Response, action: &str) -> Result<Response> {
     Ok(response)
 }
 
+async fn read_thumbnail_response(mut response: Response, max: usize) -> Result<Vec<u8>> {
+    ensure!(
+        response
+            .content_length()
+            .is_none_or(|length| length <= max as u64),
+        "Google Drive thumbnail response exceeded its permitted size."
+    );
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| anyhow!("Google Drive thumbnail response could not be read."))?
+    {
+        ensure!(
+            chunk.len() <= max.saturating_sub(body.len()),
+            "Google Drive thumbnail response exceeded its permitted size."
+        );
+        body.extend_from_slice(&chunk);
+    }
+    ensure!(
+        !body.is_empty(),
+        "Google Drive returned an empty thumbnail response."
+    );
+    Ok(body)
+}
+
+async fn decode_video_thumbnail_metadata(
+    response: Response,
+    file_id: &str,
+) -> Result<VideoThumbnailMetadata> {
+    let response = checked(response, "read video thumbnail metadata")?;
+    let body = read_thumbnail_response(response, MAX_THUMBNAIL_METADATA).await?;
+    let metadata: VideoThumbnailMetadata = serde_json::from_slice(&body)
+        .map_err(|_| anyhow!("Google Drive returned invalid thumbnail metadata."))?;
+    let subtype = metadata.mime_type.strip_prefix("video/").unwrap_or("");
+    ensure!(
+        metadata.id == file_id
+            && !metadata.trashed
+            && !subtype.is_empty()
+            && subtype.len() <= 100
+            && subtype
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+')),
+        "Google Drive thumbnail metadata does not identify the expected untrashed video."
+    );
+    ensure!(
+        metadata.has_thumbnail || metadata.thumbnail_link.is_none(),
+        "Google Drive returned inconsistent thumbnail metadata."
+    );
+    Ok(metadata)
+}
+
+fn thumbnail_response_format(response: &Response) -> Result<image::ImageFormat> {
+    let media = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .unwrap_or("")
+        .trim();
+    match media.to_ascii_lowercase().as_str() {
+        "image/jpeg" => Ok(image::ImageFormat::Jpeg),
+        "image/png" => Ok(image::ImageFormat::Png),
+        _ => bail!("Google Drive returned an unsupported thumbnail image type."),
+    }
+}
+
+fn validate_thumbnail_image(
+    bytes: &[u8],
+    format: image::ImageFormat,
+    min_width: u32,
+) -> Result<()> {
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= MAX_THUMBNAIL_BYTES,
+        "Google Drive thumbnail image exceeded its permitted size or was empty."
+    );
+    ensure!(
+        image::guess_format(bytes).ok() == Some(format),
+        "Google Drive thumbnail image did not match its format."
+    );
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(24 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader.decode().map_err(|_| {
+        anyhow!("Google Drive thumbnail image was malformed or exceeded image limits.")
+    })?;
+    ensure!(
+        decoded.width() >= min_width && decoded.height() > 0,
+        "Google Drive thumbnail image dimensions are invalid."
+    );
+    Ok(())
+}
+
+// The Drive API documents the authenticated short-lived URL but does not
+// guarantee CDN URL shapes. Fail closed for unrecognized hosts/paths: don't
+// send a bearer token to generic user-content, image proxy or arbitrary URLs.
+fn validate_thumbnail_url(raw: &str, file_id: &str) -> Result<Url> {
+    const INVALID: &str = "Google Drive returned an unrecognized thumbnail URL.";
+    ensure!(
+        valid_id(file_id)
+            && raw.len() <= 8192
+            && raw.starts_with("https://")
+            && !raw
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '\\'),
+        INVALID
+    );
+    let url = Url::parse(raw).map_err(|_| anyhow!(INVALID))?;
+    ensure!(
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+            && url.fragment().is_none()
+            && url.query().is_none_or(|query| query.len() <= 4096)
+            && url.query_pairs().all(|(key, value)| !key.chars().chain(value.chars()).any(char::is_control))
+            // Exclude normalized dot-segments and percent-encoded path separators
+            // before considering any image endpoint, even if URL parsing normalizes.
+            && !raw.split('?').next().unwrap_or("").contains("/../")
+            && !raw.split('?').next().unwrap_or("").contains("/./")
+            && !raw.split('?').next().unwrap_or("").contains('%'),
+        INVALID
+    );
+    let valid_token = |value: &str| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    };
+    let valid_size = |value: &str| {
+        value.len() <= 128
+            && valid_token(value)
+            && (value.starts_with('s') || value.starts_with('w') || value.starts_with('h'))
+            && value.bytes().any(|b| b.is_ascii_digit())
+    };
+    let allowed = match url.host_str() {
+        Some(
+            "lh3.googleusercontent.com"
+            | "lh4.googleusercontent.com"
+            | "lh5.googleusercontent.com"
+            | "lh6.googleusercontent.com",
+        ) => {
+            let (path, size) = match url.path().split_once('=') {
+                Some((path, size)) => (path, Some(size)),
+                None => (url.path(), None),
+            };
+            let endpoint = path
+                .strip_prefix("/drive-storage/")
+                .is_some_and(|opaque| opaque.len() <= 4096 && valid_token(opaque))
+                || path.strip_prefix("/d/").is_some_and(|id| id == file_id);
+            endpoint && size.is_none_or(valid_size)
+        }
+        Some("drive.google.com") if url.path() == "/thumbnail" => {
+            let mut id_count = 0;
+            let fields_valid = url.query_pairs().all(|(key, value)| match key.as_ref() {
+                "id" => {
+                    id_count += 1;
+                    value == file_id
+                }
+                "sz" => valid_size(&value),
+                "authuser" => {
+                    !value.is_empty()
+                        && value.len() <= 10
+                        && value.bytes().all(|b| b.is_ascii_digit())
+                }
+                "resourcekey" => valid_id(&value),
+                _ => false,
+            });
+            fields_valid && id_count == 1
+        }
+        _ => false,
+    };
+    ensure!(allowed, INVALID);
+    Ok(url)
+}
+
 fn verify_remote(file: &DriveFile, id: &str, parent: &str, len: u64) -> Result<()> {
     ensure!(
         file.id == id
@@ -1511,6 +1887,551 @@ mod protect {
     }
     pub fn load(_: &[u8]) -> Result<Vec<u8>> {
         bail!("The Drive token store requires Windows DPAPI.")
+    }
+}
+
+#[cfg(test)]
+mod video_thumbnail_tests {
+    use super::*;
+    use base64::{engine::general_purpose::URL_SAFE, Engine as _};
+
+    #[test]
+    fn thumbnail_url_only_accepts_exact_google_image_endpoints() {
+        for good in [
+            "https://lh3.googleusercontent.com/drive-storage/opaque-id_123=s220",
+            "https://lh4.googleusercontent.com/d/clip-id=w220-h120",
+            "https://drive.google.com/thumbnail?id=clip-id&sz=w220",
+        ] {
+            assert!(validate_thumbnail_url(good, "clip-id").is_ok());
+        }
+        for bad in [
+            "http://lh3.googleusercontent.com/d/clip-id=s220",
+            "https://lh3.googleusercontent.com.evil.example/d/clip-id=s220",
+            "https://evil.googleusercontent.com/d/clip-id=s220",
+            "https://www.googleapis.com/drive/v3/files/clip-id?alt=media",
+            "https://lh3.googleusercontent.com/proxy/opaque=s220",
+            "https://lh3.googleusercontent.com/d/other-id=s220",
+            "https://lh3.googleusercontent.com/d/clip-id%2Fother",
+            "https://lh3.googleusercontent.com/other/../d/clip-id",
+            "https://lh3.googleusercontent.com/%2e%2e/d/clip-id",
+            "https://lh3.googleusercontent.com/d/clip-id=s220#fragment",
+            "https://lh3.googleusercontent.com:1234/d/clip-id=s220",
+            "https://user@lh3.googleusercontent.com/d/clip-id=s220",
+            "https://lh3.googleusercontent.com/drive-storage/../../d/clip-id",
+            "https://drive.google.com/thumbnail?id=other-id",
+            "https://drive.google.com/thumbnail?id=clip-id&id=clip-id",
+            "https://drive.google.com/open?id=clip-id",
+            "https://drive.google.com/thumbnail?id=clip-id&redirect=https://evil.example",
+        ] {
+            assert!(
+                validate_thumbnail_url(bad, "clip-id").is_err(),
+                "unexpected allowlist match"
+            );
+        }
+        assert!(validate_thumbnail_url(
+            "https://lh3.googleusercontent.com/d/clip-id=s220",
+            "../clip-id"
+        )
+        .is_err());
+    }
+
+    fn image_bytes(format: image::ImageFormat, width: u32) -> Result<Vec<u8>> {
+        let mut writer = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(width, 120).write_to(&mut writer, format)?;
+        Ok(writer.into_inner())
+    }
+
+    struct Reply {
+        request_prefix: &'static str,
+        status: &'static str,
+        media_type: &'static str,
+        body: Vec<u8>,
+        headers: String,
+        expected_patch: Option<serde_json::Value>,
+        declared_length: Option<usize>,
+    }
+
+    impl Reply {
+        fn metadata(value: serde_json::Value) -> Self {
+            Self {
+                request_prefix: "GET /drive/v3/files/clip-id?",
+                status: "200 OK",
+                media_type: "application/json",
+                body: serde_json::to_vec(&value).unwrap(),
+                headers: String::new(),
+                expected_patch: None,
+                declared_length: None,
+            }
+        }
+
+        fn cdn(
+            prefix: &'static str,
+            status: &'static str,
+            media_type: &'static str,
+            body: Vec<u8>,
+        ) -> Self {
+            Self {
+                request_prefix: prefix,
+                status,
+                media_type,
+                body,
+                headers: String::new(),
+                expected_patch: None,
+                declared_length: None,
+            }
+        }
+
+        fn patch(value: serde_json::Value, jpeg: &[u8]) -> Self {
+            let mut r = Self::metadata(value);
+            r.request_prefix = "PATCH /drive/v3/files/clip-id?";
+            r.expected_patch = Some(json!({
+                "contentHints": {"thumbnail": {
+                    "image": URL_SAFE.encode(jpeg),
+                    "mimeType": "image/jpeg"
+                }}
+            }));
+            r
+        }
+    }
+
+    fn metadata(has: bool, link: Option<&str>) -> serde_json::Value {
+        let mut value = json!({
+            "id": "clip-id", "mimeType": "video/mp4", "trashed": false, "hasThumbnail": has
+        });
+        if let Some(link) = link {
+            value["thumbnailLink"] = json!(link);
+        }
+        value
+    }
+
+    #[cfg(windows)]
+    async fn local_client(
+        script: Vec<Reply>,
+    ) -> Result<(
+        DriveClient,
+        tempfile::TempDir,
+        tokio::task::JoinHandle<Result<()>>,
+    )> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let origin = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+        let server = tokio::spawn(async move {
+            for reply in script {
+                let (mut stream, _) = listener.accept().await?;
+                let mut packet = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let end = loop {
+                    let count = stream.read(&mut chunk).await?;
+                    ensure!(
+                        count > 0 && packet.len() <= 4 * 1024 * 1024,
+                        "Mock thumbnail request incomplete"
+                    );
+                    packet.extend_from_slice(&chunk[..count]);
+                    if let Some(position) = packet.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break position + 4;
+                    }
+                };
+                let head = std::str::from_utf8(&packet[..end])?.to_owned();
+                assert!(
+                    head.starts_with(reply.request_prefix),
+                    "Unexpected thumbnail request"
+                );
+                assert!(head
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer clip-thumbnail-mock"));
+                let first = head.lines().next().context("missing request line")?;
+                if first.contains("/drive/v3/files/") {
+                    let target = first
+                        .split_whitespace()
+                        .nth(1)
+                        .context("missing request target")?;
+                    let target = Url::parse(&format!("http://mock{target}"))?;
+                    assert!(target
+                        .query_pairs()
+                        .any(|(key, value)| key == "fields" && value == THUMBNAIL_FIELDS));
+                }
+                let length: usize = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .map_or(Ok(0), |(_, v)| v.trim().parse())?;
+                while packet.len() < end + length {
+                    let count = stream.read(&mut chunk).await?;
+                    ensure!(
+                        count > 0 && packet.len() <= 4 * 1024 * 1024,
+                        "Mock thumbnail body incomplete"
+                    );
+                    packet.extend_from_slice(&chunk[..count]);
+                }
+                if let Some(expected) = reply.expected_patch {
+                    let actual: serde_json::Value =
+                        serde_json::from_slice(&packet[end..end + length])?;
+                    assert_eq!(actual, expected);
+                } else {
+                    assert_eq!(length, 0);
+                }
+                let declared = reply.declared_length.unwrap_or(reply.body.len());
+                let header_text = format!(
+                    "HTTP/1.1 {}\r\nConnection: close\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}\r\n",
+                    reply.status, reply.media_type, declared, reply.headers
+                );
+                stream.write_all(header_text.as_bytes()).await?;
+                // For explicit oversize Content-Length tests the response
+                // deliberately omits a body; the client must reject the header.
+                if reply.declared_length.is_none() {
+                    stream.write_all(&reply.body).await?;
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        });
+        let dir = tempfile::tempdir()?;
+        let token_path = dir.path().join("token");
+        let grant = uuid::Uuid::new_v4();
+        save_token(
+            &token_path,
+            &StoredToken {
+                client_id: "mock-thumbnail".into(),
+                scope: "https://www.googleapis.com/auth/drive.file".into(),
+                refresh_token: "mock-thumbnail-refresh".into(),
+                session: Some(grant),
+            },
+        )?;
+        let mut client = DriveClient::new("mock-thumbnail", None, "drive.file", token_path)?
+            .bind_session(grant)?;
+        let inner =
+            Arc::get_mut(&mut client.0).context("Mock thumbnail client unexpectedly shared")?;
+        inner.test_origin = Some(origin);
+        inner.http = Client::builder()
+            .no_proxy()
+            .redirect(redirect::Policy::none())
+            .build()?;
+        *inner.access.get_mut() = Some(Access {
+            secret: "clip-thumbnail-mock".into(),
+            expires_at: Instant::now() + Duration::from_secs(600),
+            session: Some(grant),
+        });
+        Ok((client, dir, server))
+    }
+
+    async fn finish(server: tokio::task::JoinHandle<Result<()>>) -> Result<()> {
+        timeout(Duration::from_secs(8), server)
+            .await
+            .context("Mock thumbnail script was not fully consumed")???;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "private AppData ACL + loopback Drive mock, synthetic thumbnails only"]
+    async fn drive_only_preview_scheduler_recovers_and_reuses_after_restart() -> Result<()> {
+        use crate::{
+            catalog,
+            config::{Config, Paths},
+            preview_jobs::PreviewJobs,
+        };
+        let root = crate::ui_ipc::known_local_appdata()?;
+        let fixture = crate::ui_ipc::ensure_private_app_dir(
+            &root,
+            &format!(
+                "RustyClip-preview-integration-{}",
+                uuid::Uuid::new_v4().simple()
+            ),
+        )?;
+        let paths = Paths {
+            config: fixture.join("config.toml"),
+            local: fixture.clone(),
+        };
+        let cfg = Config::default();
+        let jpg = image_bytes(image::ImageFormat::Jpeg, 320)?;
+        let script = vec![
+            Reply::metadata(metadata(
+                true,
+                Some("https://lh3.googleusercontent.com/d/clip-id=s220"),
+            )),
+            Reply::cdn("GET /d/clip-id=s220 ", "200 OK", "image/jpeg", jpg),
+        ];
+        let (client, _token_temp, server) = local_client(script).await?;
+        let grant = client.session_id()?.context("missing synthetic grant")?;
+        catalog::update(&paths, "remote.mp4", |m| {
+            m.uploaded = true;
+            m.link = Some("https://drive.google.com/file/d/clip-id/view".into());
+            m.drive_file = Some("clip-id".into());
+            m.duration_ms = 30000;
+            m.bytes = 4000000;
+        })?;
+        let rows = catalog::index(&paths, &cfg);
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].local && rows[0].thumbnail.is_none());
+        async fn resolve(
+            manager: &mut PreviewJobs,
+            paths: &Paths,
+            cfg: &Config,
+            rows: &[crate::ui_model::ClipRow],
+        ) -> Result<(PathBuf, f64)> {
+            let started = Instant::now();
+            manager.set_visible(vec!["remote.mp4".into()]);
+            loop {
+                manager.tick(paths, cfg, rows).await;
+                let mut visible = rows.to_vec();
+                manager.overlay(&mut visible);
+                if let Some(path) = visible[0].thumbnail.take() {
+                    return Ok((path, started.elapsed().as_secs_f64() * 1000.));
+                }
+                anyhow::ensure!(
+                    started.elapsed() < Duration::from_secs(8),
+                    "No recovered Drive preview"
+                );
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let mut manager = PreviewJobs::default();
+        manager.use_mock_client(grant, client.clone());
+        let (thumb, cold_ms) = resolve(&mut manager, &paths, &cfg, &rows).await?;
+        finish(server).await?;
+        assert!(thumb.is_file());
+        assert!(!paths.clips(&cfg).exists());
+        manager.close();
+        // A refresh retains the verified OAuth grant. The stopped loopback
+        // server cannot serve a second request: the disk image must be used.
+        let mut token = read_token(&client.0.token_path)?.context("missing synthetic token")?;
+        token.refresh_token = "synthetic-refreshed-grant".into();
+        save_token(&client.0.token_path, &token)?;
+        assert_eq!(client.session_id()?, Some(grant));
+        let mut restarted = PreviewJobs::default();
+        restarted.use_mock_client(grant, client);
+        let (cached, warm_ms) = resolve(&mut restarted, &paths, &cfg, &rows).await?;
+        assert_eq!(cached, thumb);
+        assert_eq!(
+            std::fs::metadata(&cached)?.len(),
+            std::fs::metadata(&thumb)?.len()
+        );
+        let mut overlay = rows.clone();
+        restarted.overlay(&mut overlay);
+        restarted.set_session(Some(uuid::Uuid::new_v4()));
+        restarted.overlay(&mut overlay);
+        assert!(overlay[0].thumbnail.is_none());
+        let thumbnail_bytes = std::fs::metadata(&thumb)?.len();
+        println!("mock_drive_requests=2 cold_recovery_ms={cold_ms:.2} cache_restart_ms={warm_ms:.2} cache_bytes={thumbnail_bytes} video_downloads=0");
+        restarted.close();
+        // Remove precisely the unique test-owned still and metadata; not user media.
+        std::fs::remove_file(&thumb)?;
+        std::fs::remove_dir(fixture.join("cloud-thumbnails"))?;
+        std::fs::remove_file(fixture.join("catalog").join("remote.mp4.json"))?;
+        std::fs::remove_dir(fixture.join("catalog"))?;
+        std::fs::remove_dir(fixture)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn thumbnail_fetches_fresh_metadata_and_retries_expired_link() -> Result<()> {
+        let jpeg = image_bytes(image::ImageFormat::Jpeg, 320)?;
+        let png = image_bytes(image::ImageFormat::Png, 320)?;
+        let script = vec![
+            Reply::metadata(metadata(
+                true,
+                Some("https://lh3.googleusercontent.com/drive-storage/old=s220"),
+            )),
+            Reply::cdn(
+                "GET /drive-storage/old=s220 ",
+                "404 Not Found",
+                "text/plain",
+                Vec::new(),
+            ),
+            Reply::metadata(metadata(
+                true,
+                Some("https://lh3.googleusercontent.com/drive-storage/fresh=s220"),
+            )),
+            Reply::cdn(
+                "GET /drive-storage/fresh=s220 ",
+                "200 OK",
+                "image/jpeg",
+                jpeg.clone(),
+            ),
+            Reply::metadata(metadata(
+                true,
+                Some("https://lh3.googleusercontent.com/d/clip-id=s220"),
+            )),
+            Reply::cdn("GET /d/clip-id=s220 ", "200 OK", "image/png", png.clone()),
+        ];
+        let (client, _dir, server) = local_client(script).await?;
+        assert_eq!(client.fetch_video_thumbnail("clip-id").await?, Some(jpeg));
+        assert_eq!(client.fetch_video_thumbnail("clip-id").await?, Some(png));
+        finish(server).await
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn thumbnail_follows_only_one_validated_google_redirect() -> Result<()> {
+        let jpeg = image_bytes(image::ImageFormat::Jpeg, 320)?;
+        let mut redirect = Reply::cdn(
+            "GET /thumbnail?id=clip-id&sz=w220 ",
+            "302 Found",
+            "image/jpeg",
+            Vec::new(),
+        );
+        redirect.headers = "Location: https://lh3.googleusercontent.com/d/clip-id=s220\r\n".into();
+        let script = vec![
+            Reply::metadata(metadata(
+                true,
+                Some("https://drive.google.com/thumbnail?id=clip-id&sz=w220"),
+            )),
+            redirect,
+            Reply::cdn("GET /d/clip-id=s220 ", "200 OK", "image/jpeg", jpeg.clone()),
+        ];
+        let (client, _dir, server) = local_client(script).await?;
+        assert_eq!(client.fetch_video_thumbnail("clip-id").await?, Some(jpeg));
+        finish(server).await
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn thumbnail_unavailable_or_missing_link_never_guesses_endpoint() -> Result<()> {
+        let script = vec![
+            Reply::metadata(metadata(false, None)),
+            Reply::metadata(metadata(true, None)),
+        ];
+        let (client, _dir, server) = local_client(script).await?;
+        assert!(client.fetch_video_thumbnail("clip-id").await?.is_none());
+        assert!(client.fetch_video_thumbnail("clip-id").await?.is_none());
+        finish(server).await
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn thumbnail_invalid_metadata_or_external_host_never_reaches_cdn() -> Result<()> {
+        let link = Some("https://lh3.googleusercontent.com/d/clip-id=s220");
+        let mut wrong_id = metadata(true, link);
+        wrong_id["id"] = json!("wrong-id");
+        let mut trashed = metadata(true, link);
+        trashed["trashed"] = json!(true);
+        let mut non_video = metadata(true, link);
+        non_video["mimeType"] = json!("image/jpeg");
+        let mut missing = metadata(true, link);
+        missing.as_object_mut().unwrap().remove("trashed");
+        let bad = vec![
+            Reply::metadata(wrong_id),
+            Reply::metadata(trashed),
+            Reply::metadata(non_video),
+            Reply::metadata(missing),
+            Reply::metadata(metadata(true, Some("https://evil.example/d/clip-id"))),
+            Reply::metadata(metadata(false, link)),
+        ];
+        let count = bad.len();
+        let (client, _dir, server) = local_client(bad).await?;
+        for _ in 0..count {
+            let error = client.fetch_video_thumbnail("clip-id").await.unwrap_err();
+            assert!(!error.to_string().contains("https://"));
+        }
+        finish(server).await
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn thumbnail_missing_or_revoked_local_grant_stops_before_network() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let missing = DriveClient::new(
+            "mock-thumbnail",
+            None,
+            "drive.file",
+            dir.path().join("empty"),
+        )?;
+        assert!(missing.fetch_video_thumbnail("../clip-id").await.is_err());
+        assert!(missing.fetch_video_thumbnail("clip-id").await.is_err());
+        let bound = missing.bind_session(uuid::Uuid::new_v4())?;
+        assert!(bound.fetch_video_thumbnail("clip-id").await.is_err());
+        let (client, _dir, server) = local_client(Vec::new()).await?;
+        std::fs::remove_file(&client.0.token_path)?;
+        assert!(client.fetch_video_thumbnail("clip-id").await.is_err());
+        assert!(client
+            .ensure_video_thumbnail_hint("clip-id", &[])
+            .await
+            .is_err());
+        finish(server).await
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn thumbnail_rejects_forbidden_metadata_oversize_redirect_and_wrong_media() -> Result<()>
+    {
+        let link = Some("https://lh3.googleusercontent.com/d/clip-id=s220");
+        let mut forbidden = Reply::metadata(metadata(true, link));
+        forbidden.status = "403 Forbidden";
+        let mut oversized_metadata = Reply::metadata(metadata(true, link));
+        oversized_metadata.declared_length = Some(MAX_THUMBNAIL_METADATA + 1);
+        let mut oversized_image =
+            Reply::cdn("GET /d/clip-id=s220 ", "200 OK", "image/jpeg", Vec::new());
+        oversized_image.declared_length = Some(MAX_THUMBNAIL_BYTES + 1);
+        let mut redirect = Reply::cdn(
+            "GET /d/clip-id=s220 ",
+            "302 Found",
+            "image/jpeg",
+            Vec::new(),
+        );
+        redirect.headers =
+            "Location: http://127.0.0.1:9/thumbnail-redirect-not-followed\r\n".into();
+        let script = vec![
+            forbidden,
+            oversized_metadata,
+            Reply::metadata(metadata(true, link)),
+            oversized_image,
+            Reply::metadata(metadata(true, link)),
+            redirect,
+            Reply::metadata(metadata(true, link)),
+            Reply::cdn("GET /d/clip-id=s220 ", "200 OK", "video/mp4", vec![0, 1, 2]),
+            Reply::metadata(metadata(true, link)),
+            Reply::cdn(
+                "GET /d/clip-id=s220 ",
+                "200 OK",
+                "image/jpeg",
+                vec![0xff, 0xd8, 0xff, 0],
+            ),
+        ];
+        let (client, _dir, server) = local_client(script).await?;
+        for _ in 0..6 {
+            assert!(client.fetch_video_thumbnail("clip-id").await.is_err());
+        }
+        finish(server).await
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn thumbnail_hint_skips_existing_and_patches_only_same_file_metadata() -> Result<()> {
+        let jpeg = image_bytes(image::ImageFormat::Jpeg, 320)?;
+        let script = vec![
+            Reply::metadata(metadata(true, None)),
+            Reply::metadata(metadata(false, None)),
+            Reply::patch(metadata(false, None), &jpeg),
+        ];
+        let (client, _dir, server) = local_client(script).await?;
+        client.ensure_video_thumbnail_hint("clip-id", &jpeg).await?;
+        client.ensure_video_thumbnail_hint("clip-id", &jpeg).await?;
+        finish(server).await
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn thumbnail_hint_rejects_invalid_input_without_patch() -> Result<()> {
+        let too_small = image_bytes(image::ImageFormat::Jpeg, 120)?;
+        let png = image_bytes(image::ImageFormat::Png, 320)?;
+        let script = vec![
+            Reply::metadata(metadata(false, None)),
+            Reply::metadata(metadata(false, None)),
+            Reply::metadata(metadata(false, None)),
+        ];
+        let (client, _dir, server) = local_client(script).await?;
+        assert!(client
+            .ensure_video_thumbnail_hint("clip-id", &too_small)
+            .await
+            .is_err());
+        assert!(client
+            .ensure_video_thumbnail_hint("clip-id", &png)
+            .await
+            .is_err());
+        assert!(client
+            .ensure_video_thumbnail_hint("clip-id", &vec![0; MAX_THUMBNAIL_BYTES + 1])
+            .await
+            .is_err());
+        finish(server).await
     }
 }
 

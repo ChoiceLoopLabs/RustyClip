@@ -470,6 +470,27 @@ fn all_jobs(paths: &Paths) -> Vec<Job> {
         })
         .collect()
 }
+
+/// For an explicit retry UUID, enumerate the actual directory entries before
+/// opening a checkpoint. Do not construct and open only the requested path:
+/// on Windows, that could accept a differently cased alias that all_jobs rejects.
+/// An unreadable directory, mismatched UUID/path, invalid record, or completed
+/// checkpoint is still not retryable. Every accepted record is freshly unsealed.
+fn find_retryable_job(paths: &Paths, id: Uuid) -> Option<Job> {
+    let dir = paths.local.join("queue");
+    let expected = path_for(paths, id);
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path != expected {
+            continue;
+        }
+        let job = read_job(&path)?;
+        return (job.id == id && path == path_for(paths, job.id) && !job.complete).then_some(job);
+    }
+    None
+}
+
 fn promote_manual(job: &mut Job, profile: &str, session: Uuid, destination: &str) -> Result<bool> {
     anyhow::ensure!(job.owner_profile == profile && job.owner_session == Some(session),
         "This clip has an unfinished upload from a different sign-in. Its original checkpoint was kept; use a distinct filename to queue a separate copy after verifying the destination.");
@@ -705,10 +726,7 @@ pub fn retry(paths: &Paths, id: &str) -> Result<()> {
     {
         return Err(anyhow!("Upload already running."));
     }
-    let mut j = all_jobs(paths)
-        .into_iter()
-        .find(|j| j.id == key && !j.complete)
-        .context("No retryable upload was found.")?;
+    let mut j = find_retryable_job(paths, key).context("No retryable upload was found.")?;
     if reconcile_missing_receipt(paths, &mut j)? {
         return Ok(());
     }
@@ -837,7 +855,7 @@ pub fn drive_view_link(s: &str) -> bool {
             && u.path().starts_with("/file/d/")
     })
 }
-fn drive_link_matches(link: &str, id: &str) -> bool {
+pub(crate) fn drive_link_matches(link: &str, id: &str) -> bool {
     drive_view_link(link)
         && url::Url::parse(link.trim()).ok().is_some_and(|url| {
             let segments = url
@@ -896,6 +914,61 @@ fn reconcile_missing_receipt(paths: &Paths, job: &mut Job) -> Result<bool> {
     job.complete = true;
     save(paths, job)?;
     Ok(true)
+}
+
+// Only one best-effort metadata hint at a time; it must never delay replay
+// capture, the next upload, or the verified staging removal. The video itself
+// is never uploaded again and no separate remote thumbnail file is created.
+static THUMBNAIL_HINT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+async fn verified_staged_preview(
+    paths: &Paths,
+    current: &Config,
+    job: &Job,
+    id: &str,
+    drive: &DriveClient,
+) -> Result<Vec<u8>> {
+    let expected = job
+        .cloud_only_sha256
+        .clone()
+        .context("Missing staging SHA-256.")?;
+    let stamp = job
+        .original_stamp
+        .clone()
+        .context("Missing staging source stamp.")?;
+    let session = job.owner_session.context("Missing Drive grant.")?;
+    anyhow::ensure!(
+        drive.session_id()? == Some(session),
+        "Drive authorization changed."
+    );
+    // FFmpeg uses an exact read-locked staged path and bounded seeks. Cache only
+    // an image derived from the exact locally rehashed and provider-verified
+    // source. Any preview failure is independent of video upload/cleanup.
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(15),
+        catalog::staged_thumbnail(paths, current, id),
+    )
+    .await
+    .context("Thumbnail timed out.")??;
+    let p = paths.clone();
+    let source = job.path.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut file = open_staged(&p, &source, false)?;
+        validate_open_staging(&mut file, &stamp, Some(&expected))?;
+        Ok(())
+    })
+    .await??;
+    anyhow::ensure!(
+        drive.session_id()? == Some(session),
+        "Drive authorization changed."
+    );
+    let meta = catalog::load_for_local(paths, &job.path, id)?;
+    anyhow::ensure!(
+        meta.drive_file == job.state.file_id && meta.uploaded,
+        "Thumbnail receipt changed."
+    );
+    catalog::store_cloud_thumbnail(paths, &meta, session, bytes.clone()).await?;
+    Ok(bytes)
 }
 
 async fn process(
@@ -1027,11 +1100,19 @@ async fn process(
         m.saved_at = saved;
         m.folder = job.folder_name.clone();
     })?;
+    let mut thumbnail_hint = None;
     if job.cloud_only_sha256.is_some() {
         // Persist the proof and local metadata BEFORE removing media. A power loss
         // at any point either leaves staging intact or leaves a durable receipt.
         job.cleanup_verified = true;
         save(paths, job)?;
+        // Best effort, before the exact staged file is removed. No video
+        // changes or copies; the verified cache holds a small image only.
+        if live.drive.cloud_only && live.drive.auto_upload {
+            if let Ok(bytes) = verified_staged_preview(paths, &live, job, id, drive).await {
+                thumbnail_hint = Some(bytes);
+            }
+        }
         // Keep the live settings read guard throughout the synchronous final
         // hash and handle deletion so a mode change cannot race cleanup.
         {
@@ -1066,6 +1147,33 @@ async fn process(
     }
     job.complete = true;
     save(paths, job)?;
+    if let Some(jpeg) = thumbnail_hint {
+        if let Ok(permit) = THUMBNAIL_HINT.try_acquire() {
+            let client = drive.clone();
+            let remote = file_id.clone();
+            let session = job.owner_session;
+            let profile = job.owner_profile.clone();
+            let config = cfg.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let allowed = {
+                    let current = config.borrow();
+                    current.drive.cloud_only
+                        && current.drive.auto_upload
+                        && current
+                            .drive
+                            .credentials()
+                            .ok()
+                            .is_some_and(|c| c.profile == profile)
+                };
+                if allowed && session.is_some() && client.session_id().ok().flatten() == session {
+                    // Provider thumbnails take precedence. Only a verified new
+                    // video's missing native thumbnail can receive this hint.
+                    let _ = client.ensure_video_thumbnail_hint(&remote, &jpeg).await;
+                }
+            });
+        }
+    }
     if job.cleanup_verified && !job.path.exists() {
         if live.drive.auto_copy {
             let _ = clipboard::copy_text(&link);
@@ -1221,6 +1329,190 @@ pub async fn work(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn retry_lookup_fixture() -> Result<(tempfile::TempDir, Paths)> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().to_owned(),
+        };
+        fs::create_dir(paths.local.join("queue"))?;
+        Ok((temp, paths))
+    }
+
+    fn baseline_retry_lookup(paths: &Paths, key: Uuid) -> Option<Job> {
+        all_jobs(paths)
+            .into_iter()
+            .find(|j| j.id == key && !j.complete)
+    }
+
+    fn assert_retry_lookup(paths: &Paths, key: Uuid, expected: Option<Uuid>) {
+        assert_eq!(
+            baseline_retry_lookup(paths, key).map(|job| job.id),
+            expected
+        );
+        assert_eq!(find_retryable_job(paths, key).map(|job| job.id), expected);
+    }
+
+    #[test]
+    fn exact_retry_lookup_matches_baseline_and_reads_fresh_checkpoint() -> Result<()> {
+        let (_temp, paths) = retry_lookup_fixture()?;
+        let mut job = fake_job(paths.local.join("target.mp4"));
+        let decoy = fake_job(paths.local.join("decoy.mp4"));
+        fs::write(path_for(&paths, decoy.id), seal_job(&decoy)?)?;
+        let path = path_for(&paths, job.id);
+        job.state.bytes_done = 123;
+        fs::write(&path, seal_job(&job)?)?;
+        assert_retry_lookup(&paths, job.id, Some(job.id));
+        assert_eq!(
+            find_retryable_job(&paths, job.id).unwrap().state.bytes_done,
+            123
+        );
+
+        // A newly written checkpoint is authoritative, never a cached job.
+        job.state.bytes_done = 456;
+        atomic_write(&path, &seal_job(&job)?)?;
+        assert_eq!(
+            find_retryable_job(&paths, job.id).unwrap().state.bytes_done,
+            456
+        );
+        job.complete = true;
+        atomic_write(&path, &seal_job(&job)?)?;
+        assert_retry_lookup(&paths, job.id, None);
+
+        fs::remove_file(&path)?;
+        assert_retry_lookup(&paths, job.id, None);
+        assert_retry_lookup(&paths, Uuid::new_v4(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_retry_lookup_rejects_mismatch_and_case_alias_even_on_windows() -> Result<()> {
+        let (_temp, paths) = retry_lookup_fixture()?;
+        let mut job = fake_job(paths.local.join("target.mp4"));
+        job.id = Uuid::parse_str("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")?;
+        let expected = path_for(&paths, job.id);
+        let uppercase = paths
+            .local
+            .join("queue")
+            .join(format!("{}.dpapi", job.id.to_string().to_uppercase()));
+        assert_ne!(expected, uppercase);
+        fs::write(&uppercase, seal_job(&job)?)?;
+        assert_retry_lookup(&paths, job.id, None);
+        fs::remove_file(&uppercase)?;
+
+        let other = fake_job(paths.local.join("different.mp4"));
+        fs::write(&expected, seal_job(&other)?)?;
+        assert_retry_lookup(&paths, job.id, None);
+        assert_retry_lookup(&paths, other.id, None);
+
+        fs::write(&expected, b"not encrypted")?;
+        assert_retry_lookup(&paths, job.id, None);
+        let legacy = paths.local.join("queue").join(format!("{}.json", job.id));
+        fs::write(&legacy, serde_json::to_vec(&job)?)?;
+        assert_retry_lookup(&paths, job.id, None);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_retry_lookup_refuses_unreadable_directory_and_no_queue() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().to_owned(),
+        };
+        let key = Uuid::new_v4();
+        assert_retry_lookup(&paths, key, None);
+        fs::write(paths.local.join("queue"), b"not a directory")?;
+        assert_retry_lookup(&paths, key, None);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Synthetic DPAPI queue retry benchmark; run explicitly in isolation"]
+    fn benchmark_exact_retry_lookup() -> Result<()> {
+        use std::{hint::black_box, time::Instant};
+
+        fn measure(
+            paths: &Paths,
+            key: Uuid,
+            expected: Option<Uuid>,
+            count: usize,
+            case: &str,
+        ) -> Result<()> {
+            // Warm both paths against exactly the same data, then alternate
+            // order so disk/DPAPI warm-up doesn't selectively benefit one.
+            assert_retry_lookup(paths, key, expected);
+            let mut baseline_ms = Vec::new();
+            let mut exact_ms = Vec::new();
+            for round in 0..6 {
+                let mut baseline = || {
+                    let start = Instant::now();
+                    let found = black_box(baseline_retry_lookup(paths, key));
+                    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                    assert_eq!(found.map(|job| job.id), expected);
+                    baseline_ms.push(elapsed);
+                };
+                let mut exact = || {
+                    let start = Instant::now();
+                    let found = black_box(find_retryable_job(paths, key));
+                    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                    assert_eq!(found.map(|job| job.id), expected);
+                    exact_ms.push(elapsed);
+                };
+                if round % 2 == 0 {
+                    baseline();
+                    exact();
+                } else {
+                    exact();
+                    baseline();
+                }
+            }
+            baseline_ms.sort_by(f64::total_cmp);
+            exact_ms.sort_by(f64::total_cmp);
+            println!(
+                "fixtures={count} case={case} baseline_median_ms={:.3} exact_median_ms={:.3}",
+                (baseline_ms[2] + baseline_ms[3]) / 2.0,
+                (exact_ms[2] + exact_ms[3]) / 2.0,
+            );
+            Ok(())
+        }
+
+        for count in [0, 10, 100, 1000] {
+            let (_temp, paths) = retry_lookup_fixture()?;
+            let mut target = None;
+            let mut mismatch_path = None;
+            let mut mismatch_bytes = None;
+            for i in 0..count {
+                let job = fake_job(paths.local.join(format!("synthetic-{i}.mp4")));
+                let path = path_for(&paths, job.id);
+                let bytes = seal_job(&job)?;
+                fs::write(&path, &bytes)?;
+                if i == count / 2 {
+                    target = Some(job.id);
+                    mismatch_path = Some(path);
+                    mismatch_bytes = Some(bytes);
+                }
+            }
+            if let Some(key) = target {
+                measure(&paths, key, Some(key), count, "correct")?;
+            }
+            let missing = Uuid::new_v4();
+            measure(&paths, missing, None, count, "missing")?;
+            // Keep the number of sealed fixtures exactly the same: rename the
+            // target record to a different UUID, preserving its sealed bytes.
+            // At count=0 there is no non-empty mismatch case.
+            if let (Some(path), Some(bytes)) = (mismatch_path, mismatch_bytes) {
+                let wrong_key = Uuid::new_v4();
+                let wrong_path = path_for(&paths, wrong_key);
+                fs::rename(&path, &wrong_path)?;
+                assert_eq!(fs::read(&wrong_path)?, bytes);
+                measure(&paths, wrong_key, None, count, "mismatch")?;
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn complete_job_without_matching_receipt_cannot_claim_uploaded() {
         let mut job = fake_job(PathBuf::from("fixture.mp4"));

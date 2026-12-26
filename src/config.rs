@@ -26,6 +26,7 @@ pub struct Config {
     pub mute_desktop: bool,
     pub mute_mic: bool,
     pub recorder: RecorderOptions,
+    pub voice: VoiceOptions,
     pub drive: DriveOptions,
 }
 impl Default for Config {
@@ -47,10 +48,70 @@ impl Default for Config {
             mute_desktop: false,
             mute_mic: false,
             recorder: RecorderOptions::default(),
+            voice: VoiceOptions::default(),
             drive: DriveOptions::default(),
         }
     }
 }
+
+/// Hands-free clip recognition is independent of the microphone recorded into
+/// clips. Existing configurations and new profiles opt out until explicitly
+/// enabled; no audio recording path is configured.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VoiceOptions {
+    pub enabled: bool,
+    /// Exact local SAPI input token ID, never a media path. None selects default.
+    pub microphone: Option<String>,
+    pub phrase: String,
+    pub sensitivity: u8,
+}
+
+impl Default for VoiceOptions {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            microphone: None,
+            phrase: "Hey Rusty, clip that.".into(),
+            sensitivity: 65,
+        }
+    }
+}
+
+impl VoiceOptions {
+    pub fn validate(&self) -> Result<()> {
+        // Limit the recognition grammar to plain natural-language text, not
+        // markup, control sequences, a file path or a network location.
+        let phrase = self.phrase.trim_matches(' ');
+        anyhow::ensure!(
+            (3..=120).contains(&phrase.chars().count())
+                && self.phrase.chars().count() <= 120
+                && self.phrase.chars().all(|c| {
+                    c.is_alphanumeric()
+                        || matches!(c, ' ' | '\'' | '\u{2019}' | '-' | '.' | ',' | '!' | '?')
+                })
+                && phrase.chars().filter(|c| c.is_alphanumeric()).count() >= 3
+                && phrase.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '\u{2019}')
+                    .filter(|word| !word.is_empty()).count() <= 32,
+            "Voice clip phrase must be 3–120 characters of plain words and punctuation (up to 32 words)."
+        );
+        anyhow::ensure!(
+            self.microphone.as_ref().is_none_or(|id| {
+                !id.trim().is_empty()
+                    && id.len() <= 1024
+                    && !id.chars().any(char::is_control)
+                    && !id.contains("://")
+            }),
+            "Choose a valid local voice-recognition microphone or the default microphone."
+        );
+        anyhow::ensure!(
+            (1..=100).contains(&self.sensitivity),
+            "Voice clipping sensitivity must be between 1 and 100."
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DriveOptions {
@@ -294,6 +355,7 @@ impl Paths {
         atomic_write(&self.config, d.to_string().as_bytes())
     }
     pub fn save_ui_settings(&self, next: &Config) -> Result<()> {
+        next.voice.validate()?;
         let _lock = ConfigLock::acquire()?;
         let old = String::from_utf8(read_bounded(&self.config, 1024 * 1024, "config.toml")?)?;
         let mut d = old
@@ -396,6 +458,20 @@ impl Paths {
             "system_audio_device",
             next.recorder.system_audio_device.clone().map(value),
         );
+        if d.get("voice").is_none() {
+            d["voice"] = Item::Table(Table::new());
+        }
+        let voice = d["voice"]
+            .as_table_mut()
+            .context("[voice] must be a table")?;
+        voice["enabled"] = value(next.voice.enabled);
+        maybe(
+            voice,
+            "microphone",
+            next.voice.microphone.clone().map(value),
+        );
+        voice["phrase"] = value(next.voice.phrase.clone());
+        voice["sensitivity"] = value(i64::from(next.voice.sensitivity));
         if d.get("drive").is_none() {
             d["drive"] = Item::Table(Table::new())
         }
@@ -532,6 +608,10 @@ impl Config {
             organize_by_game: self.drive.organize_by_game,
             start_buffer_on_launch: self.start_buffer_on_launch,
             clip_saved_sound: self.clip_saved_sound,
+            voice_enabled: self.voice.enabled,
+            voice_microphone: self.voice.microphone.clone(),
+            voice_phrase: self.voice.phrase.clone(),
+            voice_sensitivity: self.voice.sensitivity,
             start_with_windows: self.start_with_windows,
             close_to_tray: self.close_to_tray,
             appearance_mode: self.appearance_mode.clone(),
@@ -616,6 +696,12 @@ impl Config {
         next.drive.organize_by_game = x.organize_by_game;
         next.start_buffer_on_launch = x.start_buffer_on_launch;
         next.clip_saved_sound = x.clip_saved_sound;
+        next.voice = VoiceOptions {
+            enabled: x.voice_enabled,
+            microphone: x.voice_microphone,
+            phrase: x.voice_phrase,
+            sensitivity: x.voice_sensitivity,
+        };
         next.start_with_windows = x.start_with_windows;
         next.close_to_tray = x.close_to_tray;
         next.appearance_mode = x.appearance_mode;
@@ -629,6 +715,7 @@ impl Config {
         Ok(next)
     }
     pub fn validate(&self, paths: &Paths) -> Result<()> {
+        self.voice.validate()?;
         if !matches!(
             self.appearance_mode.as_str(),
             "medal" | "liquid" | "frosted" | "dark" | "light"
@@ -1020,6 +1107,205 @@ mod recovery_tests {
         assert!(saved.ui_settings().start_buffer_on_launch);
         assert!(!saved.start_with_windows);
         assert!(!saved.drive.auto_upload);
+        Ok(())
+    }
+
+    #[test]
+    fn old_and_new_config_voice_clipping_is_disabled_by_default() -> Result<()> {
+        let old: Config = toml::from_str("hotkey = \"Alt+F10\"\n")?;
+        let template: Config = toml::from_str(include_str!("../config.example.toml"))?;
+        let fresh = Config::default();
+        let partial: Config = toml::from_str("[voice]\nenabled = true\n")?;
+        let defaults = VoiceOptions::default();
+        for voice in [&old.voice, &template.voice, &fresh.voice] {
+            assert_eq!(voice, &defaults);
+            assert!(!voice.enabled);
+            assert!(voice.microphone.is_none());
+            assert_eq!(voice.phrase, "Hey Rusty, clip that.");
+            assert_eq!(voice.sensitivity, 65);
+        }
+        assert!(partial.voice.enabled);
+        assert!(partial.voice.microphone.is_none());
+        assert_eq!(partial.voice.phrase, defaults.phrase);
+        assert_eq!(partial.voice.sensitivity, defaults.sensitivity);
+        assert!(toml::from_str::<Config>(
+            "[voice]\nexternal_audio_url = \"https://example.test\"\n"
+        )
+        .is_err());
+        assert!(toml::from_str::<Config>("[voice]\nsensitivity = -1\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn voice_settings_round_trip_and_keep_independent_capture_and_drive_controls() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().into(),
+        };
+        let session = uuid::Uuid::new_v4();
+        let original = format!(
+            "# Keep this comment\nclip_saved_sound = false\nmute_mic = true\n\n[recorder]\nsystem_audio = false\n\n[drive]\nfolder_id = \"root\"\nfolder_name = \"Fixture\"\nfolder_owner_session = \"{session}\"\nauto_upload = false\n"
+        );
+        fs::write(&paths.config, &original)?;
+        let cfg = paths.load()?;
+        let previous_drive = toml::to_string(&cfg.drive)?;
+        let previous_capture = toml::to_string(&cfg.recorder)?;
+        let mut ui = cfg.ui_settings();
+        assert!(!ui.voice_enabled);
+        assert!(!ui.clip_saved_sound);
+        assert!(ui.mute_mic);
+        ui.voice_enabled = true;
+        ui.voice_microphone =
+            Some(r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech\AudioInput\Tokens\fixture".into());
+        ui.voice_phrase = "Rusty, save my clip!".into();
+        ui.voice_sensitivity = 83;
+        let next = cfg.with_ui(ui, &paths)?;
+        paths.save_ui_settings(&next)?;
+        let saved = paths.load()?;
+        assert_eq!(saved.voice, next.voice);
+        assert_eq!(saved.ui_settings().voice_sensitivity, 83);
+        assert_eq!(saved.ui_settings().voice_phrase, "Rusty, save my clip!");
+        assert!(saved.ui_settings().voice_enabled);
+        assert_eq!(saved.ui_settings().voice_microphone, next.voice.microphone);
+        assert!(!saved.clip_saved_sound);
+        assert!(saved.mute_mic);
+        assert_eq!(toml::to_string(&saved.drive)?, previous_drive);
+        assert_eq!(toml::to_string(&saved.recorder)?, previous_capture);
+        assert!(fs::read_to_string(&paths.config)?.contains("# Keep this comment"));
+
+        let mut ui = saved.ui_settings();
+        ui.voice_enabled = false;
+        ui.voice_microphone = None;
+        let next = saved.with_ui(ui, &paths)?;
+        paths.save_ui_settings(&next)?;
+        let saved = paths.load()?;
+        assert!(!saved.voice.enabled);
+        assert!(saved.voice.microphone.is_none());
+        assert_eq!(saved.voice.phrase, "Rusty, save my clip!");
+        assert_eq!(saved.voice.sensitivity, 83);
+        let doc: toml::Value = toml::from_str(&fs::read_to_string(&paths.config)?)?;
+        assert!(doc["voice"].get("microphone").is_none());
+        assert!(!saved.clip_saved_sound);
+        assert!(saved.mute_mic);
+        assert_eq!(toml::to_string(&saved.drive)?, previous_drive);
+        assert_eq!(toml::to_string(&saved.recorder)?, previous_capture);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_voice_options_are_rejected_without_writing_settings() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().into(),
+        };
+        let original = b"start_buffer_on_launch = false\n";
+        fs::write(&paths.config, original)?;
+        let cfg = paths.load()?;
+        let mut invalid = Vec::new();
+        for phrase in [
+            "",
+            "hi",
+            "   ",
+            "???",
+            "a!!",
+            "Hello\nRusty",
+            "file://evil",
+            "<grammar>",
+        ] {
+            invalid.push(VoiceOptions {
+                phrase: phrase.into(),
+                ..VoiceOptions::default()
+            });
+        }
+        invalid.push(VoiceOptions {
+            phrase: "a".repeat(121),
+            ..VoiceOptions::default()
+        });
+        invalid.push(VoiceOptions {
+            phrase: "a ".repeat(33),
+            ..VoiceOptions::default()
+        });
+        for microphone in ["", "   ", "input\0one", "https://example.test/input"] {
+            invalid.push(VoiceOptions {
+                microphone: Some(microphone.into()),
+                ..VoiceOptions::default()
+            });
+        }
+        invalid.push(VoiceOptions {
+            microphone: Some("a".repeat(1025)),
+            ..VoiceOptions::default()
+        });
+        for sensitivity in [0, 101] {
+            invalid.push(VoiceOptions {
+                sensitivity,
+                ..VoiceOptions::default()
+            });
+        }
+        for voice in invalid {
+            assert!(voice.validate().is_err());
+            let mut next = cfg.clone();
+            next.voice = voice.clone();
+            assert!(next.validate(&paths).is_err());
+            assert!(paths.save_ui_settings(&next).is_err());
+            let mut ui = cfg.ui_settings();
+            ui.voice_phrase = voice.phrase;
+            ui.voice_microphone = voice.microphone;
+            ui.voice_sensitivity = voice.sensitivity;
+            assert!(cfg.with_ui(ui, &paths).is_err());
+            assert_eq!(fs::read(&paths.config)?, original);
+        }
+        for sensitivity in [1, 100] {
+            assert!(VoiceOptions {
+                sensitivity,
+                ..VoiceOptions::default()
+            }
+            .validate()
+            .is_ok());
+        }
+        assert!(VoiceOptions {
+            phrase: "Café Rusty, clip that!".into(),
+            ..VoiceOptions::default()
+        }
+        .validate()
+        .is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_enabled_voice_config_recovers_disabled_and_preserves_backup() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().into(),
+        };
+        let invalid = b"[voice]\nenabled = true\nsensitivity = 0\n";
+        fs::write(&paths.config, invalid)?;
+        assert!(paths.load().is_err());
+        let (safe, recovered) = paths.load_for_startup()?;
+        assert!(recovered);
+        assert_eq!(safe.voice, VoiceOptions::default());
+        assert!(!safe.voice.enabled);
+        assert!(!safe.start_buffer_on_launch);
+        let mut backups = fs::read_dir(temp.path())?
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("config.invalid-")
+            });
+        assert_eq!(
+            fs::read(
+                backups
+                    .next()
+                    .context("missing invalid config backup")?
+                    .path()
+            )?,
+            invalid
+        );
+        assert!(backups.next().is_none());
         Ok(())
     }
 

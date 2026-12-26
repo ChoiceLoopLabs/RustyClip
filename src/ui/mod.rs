@@ -11,13 +11,13 @@ use crate::ui_ipc;
 use crate::ui_model::{AppEvent, Snapshot, UiCommand};
 use anyhow::{anyhow, Result};
 use eframe::egui::{self, pos2, vec2, Align, Align2, FontId, Layout, RichText, Sense};
-use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::Duration;
+use std::{collections::HashSet, path::PathBuf};
 
 use clip_viewer::ClipViewer;
 use drive_picker::DrivePicker;
-use library::LibraryView;
+use library::{thumbnail_path, timeline_path, LibraryView, PreviewAccess, MAX_VISIBLE_THUMBNAILS};
 use settings::SettingsView;
 use sidebar::Route;
 use theme::{Icon, BG, LIVE, MUTED, READY, SIDEBAR, TEXT};
@@ -55,6 +55,57 @@ pub fn run(root: PathBuf, token: String) -> Result<()> {
     .map_err(|e| anyhow!("could not open the RustyClip dashboard: {e}"))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ThumbnailScope {
+    Home,
+    Library,
+    Detail(String),
+}
+
+#[derive(Default)]
+struct ThumbnailVisibility {
+    scope: Option<ThumbnailScope>,
+    ids: Vec<String>,
+}
+impl ThumbnailVisibility {
+    fn sync(
+        &mut self,
+        tx: &Sender<UiCommand>,
+        scope: Option<ThumbnailScope>,
+        mut ids: Vec<String>,
+    ) {
+        // Switching routes/details always releases obsolete demand first. An
+        // identical subsequent render does not send repeated network requests.
+        if self.scope != scope && !self.ids.is_empty() {
+            if tx.send(UiCommand::VisibleThumbnails(Vec::new())).is_err() {
+                return;
+            }
+            self.ids.clear();
+        }
+        if scope.is_none() {
+            ids.clear();
+        }
+        ids.truncate(MAX_VISIBLE_THUMBNAILS);
+        if self.ids != ids {
+            if tx.send(UiCommand::VisibleThumbnails(ids.clone())).is_err() {
+                return;
+            }
+            self.ids = ids;
+        }
+        self.scope = scope;
+    }
+}
+
+fn preview_identity_changed(old: &Snapshot, next: &Snapshot) -> bool {
+    old.drive_auth_epoch != next.drive_auth_epoch
+        || old.drive_account != next.drive_account
+        || old.drive_connected != next.drive_connected
+        || old.drive_profile_safe != next.drive_profile_safe
+        || old.drive_preview_ready != next.drive_preview_ready
+        || old.drive_auth_busy != next.drive_auth_busy
+        || old.state_error != next.state_error
+}
+
 struct Shell {
     tx: Sender<UiCommand>,
     rx: Receiver<AppEvent>,
@@ -73,6 +124,7 @@ struct Shell {
     route: Route,
     selected: Option<String>,
     library: LibraryView,
+    thumbnail_visibility: ThumbnailVisibility,
     game_art_cache: library::TextureCache,
     viewer: ClipViewer,
     uploads: UploadsView,
@@ -102,6 +154,7 @@ impl Shell {
             route: Route::Library,
             selected: None,
             library: LibraryView::default(),
+            thumbnail_visibility: ThumbnailVisibility::default(),
             game_art_cache: library::TextureCache::default(),
             viewer: ClipViewer::default(),
             uploads: UploadsView::default(),
@@ -120,6 +173,7 @@ impl Shell {
                     self.picker.sync_identity(&s);
                     self.settings.sync_drive_identity(&s);
                     self.has_state = s.state_error.is_none();
+                    self.reconcile_previews(&s);
                     self.snapshot = s;
                 }
                 Ok(AppEvent::Toast(text)) => self.toasts.push(text),
@@ -167,6 +221,9 @@ impl Shell {
                                 Some(std::time::Instant::now() + Duration::from_secs(2));
                         }
                         ctx.request_repaint_after(Duration::from_secs(2));
+                        self.clear_preview_demand();
+                        self.library.clear_previews();
+                        self.viewer.clear_previews();
                         clear_live_state(&mut self.snapshot);
                     }
                     self.online = false;
@@ -175,6 +232,48 @@ impl Shell {
             }
         }
     }
+    fn clear_preview_demand(&mut self) {
+        self.thumbnail_visibility.sync(&self.tx, None, Vec::new());
+    }
+
+    fn reconcile_previews(&mut self, next: &Snapshot) {
+        if preview_identity_changed(&self.snapshot, next) {
+            // Drop ready textures, pending decoder work, and retry failure
+            // state before any new account's snapshot can be rendered.
+            self.clear_preview_demand();
+            self.library.clear_previews();
+            self.viewer.clear_previews();
+            return;
+        }
+        let access = PreviewAccess::from_snapshot(next);
+        let allowed: HashSet<_> = next
+            .clips
+            .iter()
+            .flat_map(|clip| [thumbnail_path(clip, access), timeline_path(clip)])
+            .flatten()
+            .collect();
+        // A replaced or no-longer-authorized cache path cannot be reused by an
+        // old texture or an in-flight asynchronous decode.
+        self.library.retain_preview_paths(&allowed);
+        self.viewer.retain_preview_paths(&allowed);
+    }
+
+    fn thumbnail_scope(&self) -> Option<ThumbnailScope> {
+        if !self.online || !self.has_state || self.close_sent || self.snapshot.state_error.is_some()
+        {
+            return None;
+        }
+        match self.route {
+            Route::Home => Some(ThumbnailScope::Home),
+            Route::Library => self
+                .selected
+                .as_ref()
+                .map(|id| ThumbnailScope::Detail(id.clone()))
+                .or(Some(ThumbnailScope::Library)),
+            _ => None,
+        }
+    }
+
     fn action(&mut self, cmd: UiCommand) {
         if self.tx.send(cmd).is_err() {
             self.toasts
@@ -184,6 +283,7 @@ impl Shell {
 
     fn request_shutdown(&mut self, ctx: &egui::Context) {
         if !self.close_sent {
+            self.clear_preview_demand();
             self.action(UiCommand::Quit);
             self.close_sent = true;
             self.close_at = Some(std::time::Instant::now() + Duration::from_millis(350));
@@ -457,6 +557,7 @@ impl eframe::App for Shell {
         }
         if ctx.input(|i| i.viewport().minimized == Some(true)) && !self.close_sent {
             // Keep the IPC wakeup available without scheduling thumbnail work or animations.
+            self.clear_preview_demand();
             ctx.request_repaint_after(Duration::from_secs(1));
             return;
         }
@@ -472,6 +573,9 @@ impl eframe::App for Shell {
         if sidebar::show(ctx, &mut self.route) {
             self.selected = None;
         }
+        let access = PreviewAccess::from_snapshot(&self.snapshot);
+        let mut rendered_scope = None;
+        let mut visible_ids = Vec::new();
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -507,8 +611,9 @@ impl eframe::App for Shell {
                 }
                 match self.route {
                     Route::Home => {
+                        rendered_scope = Some(ThumbnailScope::Home);
                         let (selected, browse) =
-                            self.library.show_home(ui, &self.snapshot, &self.tx);
+                            self.library.show_home(ui, &self.snapshot, &self.tx, &mut visible_ids);
                         if browse || selected.is_some() {
                             self.selected = selected;
                             self.viewer = ClipViewer::default();
@@ -528,13 +633,16 @@ impl eframe::App for Shell {
                                 });
                             }
                             if let Some(clip) = self.snapshot.clips.iter().find(|r| Some(&r.id)==self.selected.as_ref()) {
+                                rendered_scope = Some(ThumbnailScope::Detail(clip.id.clone()));
                                 if !self.viewer.show(
                                     ui,
                                     clip,
                                     self.snapshot.drive_destination_ready
                                         && self.snapshot.drive_connected
                                         && !self.snapshot.drive_auth_busy,
+                                    access,
                                     &self.tx,
+                                    &mut visible_ids,
                                 ) {
                                     self.selected = None;
                                 }
@@ -543,7 +651,9 @@ impl eframe::App for Shell {
                             }
                         }
                         if self.selected.is_none() {
-                            if let Some(id) = self.library.show(ui, &self.snapshot, &self.tx) {
+                            rendered_scope = Some(ThumbnailScope::Library);
+                            visible_ids.clear();
+                            if let Some(id) = self.library.show(ui, &self.snapshot, &self.tx, &mut visible_ids) {
                                 self.selected = Some(id);
                                 self.viewer = ClipViewer::default();
                                 ctx.request_repaint();
@@ -563,6 +673,15 @@ impl eframe::App for Shell {
                     Route::Drive => self.picker.show(ui, &self.snapshot, &self.tx),
                 }
             });
+        // Never send visibility for a view navigated away from during this frame.
+        // On the next frame the new scope reports its own actual visible IDs.
+        let current_scope = self.thumbnail_scope();
+        if rendered_scope == current_scope {
+            self.thumbnail_visibility
+                .sync(&self.tx, rendered_scope, visible_ids);
+        } else {
+            self.clear_preview_demand();
+        }
         self.toasts.show(ctx);
         ctx.request_repaint_after(Duration::from_millis(if !self.online {
             750
@@ -648,6 +767,56 @@ fn state_chip(ui: &mut egui::Ui, snap: &Snapshot, online: bool, has_state: bool)
 #[cfg(test)]
 mod connection_tests {
     use super::*;
+
+    #[test]
+    fn thumbnail_visibility_sends_only_changes_and_cancels_obsolete_scope() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut demand = ThumbnailVisibility::default();
+        let ids = vec!["clip.mp4".to_owned()];
+        let take_ids = || match rx.try_recv().unwrap() {
+            UiCommand::VisibleThumbnails(ids) => ids,
+            _ => panic!("unexpected UI command"),
+        };
+        demand.sync(&tx, Some(ThumbnailScope::Library), ids.clone());
+        assert_eq!(take_ids(), ids);
+        demand.sync(&tx, Some(ThumbnailScope::Library), ids.clone());
+        assert!(rx.try_recv().is_err());
+        demand.sync(
+            &tx,
+            Some(ThumbnailScope::Detail("clip.mp4".into())),
+            ids.clone(),
+        );
+        assert!(take_ids().is_empty());
+        assert_eq!(take_ids(), ids);
+        demand.sync(&tx, None, Vec::new());
+        assert!(take_ids().is_empty());
+        demand.sync(&tx, None, Vec::new());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn preview_identity_tracks_grant_and_sign_out() {
+        let old = Snapshot {
+            drive_profile_safe: true,
+            drive_connected: true,
+            drive_account: "first".into(),
+            drive_auth_epoch: 7,
+            ..Default::default()
+        };
+        let mut next = old.clone();
+        assert!(!preview_identity_changed(&old, &next));
+        next.drive_auth_epoch += 1;
+        assert!(preview_identity_changed(&old, &next));
+        next = old.clone();
+        next.drive_connected = false;
+        assert!(preview_identity_changed(&old, &next));
+        next = old.clone();
+        next.drive_auth_busy = true;
+        assert!(preview_identity_changed(&old, &next));
+        next = old.clone();
+        next.drive_account = "second".into();
+        assert!(preview_identity_changed(&old, &next));
+    }
 
     #[test]
     fn compact_header_labels_mark_abbreviation() {

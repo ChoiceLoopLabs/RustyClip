@@ -15,6 +15,7 @@ mod game_artwork;
 mod game_detection;
 mod native_backdrop;
 mod native_player;
+mod preview_jobs;
 mod queue;
 mod studio_service;
 mod tray_hotkey;
@@ -23,6 +24,12 @@ mod ui_ipc;
 mod ui_model;
 mod update_check;
 mod uploader;
+mod voice;
+mod voice_mic;
+#[cfg(test)]
+#[allow(dead_code)]
+mod voice_sapi;
+mod voice_vosk;
 
 use anyhow::{anyhow, bail, Context, Result};
 use buffer::{ClipRecorder, FfmpegRecorder};
@@ -790,6 +797,113 @@ fn open_local(p: PathBuf) -> Result<()> {
     open::that_detached(p).context("couldn't open requested path")
 }
 
+#[derive(Default)]
+struct ClipTriggerGate {
+    last_admitted: Option<(Instant, bool)>,
+}
+impl ClipTriggerGate {
+    fn allows(&self, now: Instant, voice: bool) -> bool {
+        self.last_admitted.is_none_or(|(last, prior_voice)| {
+            !(voice || prior_voice) || now.saturating_duration_since(last) >= Duration::from_secs(2)
+        })
+    }
+    fn admitted(&mut self, now: Instant, voice: bool) {
+        self.last_admitted = Some((now, voice));
+    }
+}
+
+fn voice_unavailable(studio: &ui_ipc::Bridge) {
+    if let Ok(mut live) = studio.live.lock() {
+        live.voice.state = ui_model::VoiceStatus::Unavailable;
+        live.voice.detail =
+            "Local voice recognition is unavailable. Keyboard clipping still works.".into();
+        live.voice.level = None;
+    }
+}
+
+fn start_voice_worker(
+    studio: Arc<ui_ipc::Bridge>,
+    atx: async_mpsc::UnboundedSender<Action>,
+    options: config::VoiceOptions,
+) -> (
+    Option<mpsc::Sender<voice::VoiceCommand>>,
+    Option<thread::JoinHandle<()>>,
+) {
+    let (tx, rx) = mpsc::channel();
+    let worker_studio = studio.clone();
+    let worker = thread::Builder::new()
+        .name("rusty-voice".into())
+        .spawn(move || {
+            voice::run(rx, move |event| match event {
+                voice::VoiceEvent::Clip(recognized_options) => {
+                    // A slow supervisor cannot accumulate an unbounded queue of voice
+                    // commands. The single pending recognition carries its timestamp.
+                    if worker_studio
+                        .voice_event_pending
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        if atx
+                            .send(Action::VoiceClip(recognized_options, Instant::now()))
+                            .is_err()
+                        {
+                            worker_studio
+                                .voice_event_pending
+                                .store(false, Ordering::Release);
+                        }
+                    }
+                }
+                voice::VoiceEvent::State(state, detail) => {
+                    if matches!(
+                        &state,
+                        ui_model::VoiceStatus::TestPassed
+                            | ui_model::VoiceStatus::TestTimedOut
+                            | ui_model::VoiceStatus::Disabled
+                            | ui_model::VoiceStatus::Unavailable
+                    ) {
+                        worker_studio
+                            .voice_test_pending
+                            .store(false, Ordering::Release);
+                    }
+                    if let Ok(mut live) = worker_studio.live.lock() {
+                        if matches!(
+                            &state,
+                            ui_model::VoiceStatus::Disabled | ui_model::VoiceStatus::Unavailable
+                        ) {
+                            live.voice.level = None;
+                        }
+                        live.voice.state = state;
+                        live.voice.detail = detail;
+                    }
+                }
+                voice::VoiceEvent::Level(level) => {
+                    if let Ok(mut live) = worker_studio.live.lock() {
+                        live.voice.level = level.map(|v| v.min(100));
+                    }
+                }
+                voice::VoiceEvent::Devices(devices) => {
+                    if let Ok(mut live) = worker_studio.live.lock() {
+                        live.voice.devices = devices.into_iter().take(64).collect();
+                    }
+                }
+            });
+        });
+    match worker {
+        Ok(handle) => {
+            if tx.send(voice::VoiceCommand::Configure(options)).is_err() {
+                voice_unavailable(&studio);
+            }
+            // Enumeration is metadata-only; it never opens a microphone.
+            let _ = tx.send(voice::VoiceCommand::ScanDevices);
+            (Some(tx), Some(handle))
+        }
+        Err(_) => {
+            voice_unavailable(&studio);
+            (None, None)
+        }
+    }
+}
+
 async fn supervise(
     paths: Paths,
     mut actions: async_mpsc::UnboundedReceiver<Action>,
@@ -799,7 +913,12 @@ async fn supervise(
     up: mpsc::Sender<Update>,
     shutdown: watch::Sender<bool>,
     studio: Arc<ui_ipc::Bridge>,
+    voice_control: Option<mpsc::Sender<voice::VoiceCommand>>,
 ) {
+    let mut voice_options = cfg.borrow().voice.clone();
+    let mut last_voice_scan: Option<Instant> = None;
+    let mut last_voice_test: Option<Instant> = None;
+    let mut triggers = ClipTriggerGate::default();
     let mut drive_ui: Option<tokio::task::JoinHandle<()>> = None;
     let clip_pending = studio.clip_pending.clone();
     while let Some(action) = actions.recv().await {
@@ -849,29 +968,96 @@ async fn supervise(
                 studio.event(&ui_model::AppEvent::SettingsSaved(result.is_ok(), message));
                 result
             }
-            Action::Clip => PendingClip::acquire(&clip_pending)
-                .context("A clip is already saving. Try again shortly.")
-                .and_then(|pending| {
-                    if studio.live.lock().is_ok_and(|l| l.auth_busy) {
-                        bail!("Wait for Google Drive setup to finish before saving a clip.");
-                    }
-                    let game = if current.recorder.capture_window_title.is_some() {
-                        game_detection::GameInfo {
-                            id: "window-capture".into(),
-                            title: "Window capture".into(),
-                            art_key: String::new(),
+            action @ (Action::Clip | Action::VoiceClip(_, _)) => {
+                let is_voice = matches!(&action, Action::VoiceClip(_, _));
+                let now = Instant::now();
+                // Stale recognized commands cannot save after disable, a phrase
+                // edit, sensitivity edit, or microphone selection change.
+                if let Action::VoiceClip(ref recognized, detected_at) = action {
+                    studio.voice_event_pending.store(false, Ordering::Release);
+                    if studio.voice_test_pending.load(Ordering::Acquire) {
+                        if last_voice_test.is_some_and(|t| t.elapsed() < Duration::from_secs(20)) {
+                            continue;
                         }
-                    } else {
-                        studio
-                            .live
-                            .lock()
-                            .map(|l| l.replay_game(Instant::now(), current.recorder.buffer_seconds))
-                            .unwrap_or_default()
-                    };
-                    record
-                        .try_send(Record::Clip(Box::new(current), pending, game))
-                        .map_err(|_| anyhow!("Recorder is busy. Try again shortly."))
-                }),
+                        studio.voice_test_pending.store(false, Ordering::Release);
+                    }
+                    // Never save a delayed replay after a long supervisor stall.
+                    if now.saturating_duration_since(detected_at) > Duration::from_secs(2) {
+                        continue;
+                    }
+                    if !current.voice.enabled || recognized != &current.voice {
+                        continue;
+                    }
+                    let ready = studio.live.lock().is_ok_and(|l| {
+                        l.recording && !l.paused && l.seconds >= current.recorder.buffer_seconds
+                    });
+                    if !ready {
+                        status(&up, "Voice command heard; replay buffer is not ready.");
+                        continue;
+                    }
+                }
+                // Do not change deliberate keyboard-to-keyboard clipping; suppress
+                // only close voice/manual collisions in addition to the export gate.
+                if !triggers.allows(now, is_voice) {
+                    continue;
+                }
+                let admitted = PendingClip::acquire(&clip_pending)
+                    .context("A clip is already saving. Try again shortly.")
+                    .and_then(|pending| {
+                        if studio.live.lock().is_ok_and(|l| l.auth_busy) {
+                            bail!("Wait for Google Drive setup to finish before saving a clip.");
+                        }
+                        let game = if current.recorder.capture_window_title.is_some() {
+                            game_detection::GameInfo {
+                                id: "window-capture".into(),
+                                title: "Window capture".into(),
+                                art_key: String::new(),
+                            }
+                        } else {
+                            studio
+                                .live
+                                .lock()
+                                .map(|l| {
+                                    l.replay_game(Instant::now(), current.recorder.buffer_seconds)
+                                })
+                                .unwrap_or_default()
+                        };
+                        record
+                            .try_send(Record::Clip(Box::new(current), pending, game))
+                            .map_err(|_| anyhow!("Recorder is busy. Try again shortly."))
+                    });
+                if admitted.is_ok() {
+                    triggers.admitted(now, is_voice);
+                }
+                admitted
+            }
+            Action::TestVoiceClip => {
+                if !current.voice.enabled {
+                    Err(anyhow!("Enable and save Voice Clipping before testing."))
+                } else if last_voice_test.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+                    Ok(())
+                } else if let Some(tx) = &voice_control {
+                    last_voice_test = Some(Instant::now());
+                    studio.voice_test_pending.store(true, Ordering::Release);
+                    tx.send(voice::VoiceCommand::Test).map_err(|_| {
+                        studio.voice_test_pending.store(false, Ordering::Release);
+                        anyhow!("Local voice recognition is unavailable.")
+                    })
+                } else {
+                    Err(anyhow!("Local voice recognition is unavailable."))
+                }
+            }
+            Action::ScanVoiceDevices => {
+                if last_voice_scan.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+                    Ok(())
+                } else if let Some(tx) = &voice_control {
+                    last_voice_scan = Some(Instant::now());
+                    tx.send(voice::VoiceCommand::ScanDevices)
+                        .map_err(|_| anyhow!("Local voice recognition is unavailable."))
+                } else {
+                    Err(anyhow!("Local voice recognition is unavailable."))
+                }
+            }
             Action::TogglePause => {
                 let live = studio.live.lock();
                 if !live.as_ref().is_ok_and(|l| !l.auth_busy) {
@@ -1020,6 +1206,17 @@ async fn supervise(
         if let Err(e) = result {
             status(&up, e.to_string());
         }
+        let next_voice = cfg.borrow().voice.clone();
+        if next_voice != voice_options {
+            studio.voice_test_pending.store(false, Ordering::Release);
+            voice_options = next_voice.clone();
+            if voice_control
+                .as_ref()
+                .is_none_or(|tx| tx.send(voice::VoiceCommand::Configure(next_voice)).is_err())
+            {
+                voice_unavailable(&studio);
+            }
+        }
     }
     let _ = up.send(Update::Exit);
     shutdown.send_replace(true);
@@ -1137,6 +1334,8 @@ fn run(cli: Option<&str>) -> Result<()> {
     let (atx, arx) = async_mpsc::unbounded_channel();
     let (utx, urx) = mpsc::channel();
     let studio = Arc::new(ui_ipc::Bridge::new(paths.clone())?);
+    let (voice_control, voice_worker) =
+        start_voice_worker(studio.clone(), atx.clone(), cfg.voice.clone());
     let (rtx, rrx) = mpsc::sync_channel(3);
     let (cfg_tx, cfg_rx) = watch::channel(cfg.clone());
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -1150,8 +1349,10 @@ fn run(cli: Option<&str>) -> Result<()> {
                 changed = inspect_stop.changed() => { if changed.is_err() || *inspect_stop.borrow() { break; } }
                 next = clip_inspect_rx.recv() => {
                     let Some((cfg, id)) = next else { break; };
-                    if let Err(e) = catalog::inspect(&inspect_paths, &cfg, &id).await {
-                        tracing::debug!(error=%e, "clip metadata unavailable; Studio can retry");
+                    if catalog::prepare_saved_thumbnail(&inspect_paths, &cfg, &id).await.is_err() {
+                        // Media/metadata remain intact even if preview generation fails;
+                        // the dashboard will retry on demand.
+                        tracing::debug!("clip preview unavailable; Studio can retry");
                     }
                 }
             }
@@ -1205,6 +1406,7 @@ fn run(cli: Option<&str>) -> Result<()> {
         utx,
         stop_tx,
         studio.clone(),
+        voice_control.clone(),
     ));
     if cli != Some("--tray-only") {
         let _ = atx.send(Action::ShowStudio);
@@ -1212,6 +1414,20 @@ fn run(cli: Option<&str>) -> Result<()> {
     let ui = tray_hotkey::run_with_studio(&cfg.hotkey, atx.clone(), urx, Some(studio.clone()));
     let _ = atx.send(Action::Quit);
     let _ = rt.block_on(ctl);
+    if let Some(tx) = voice_control {
+        let _ = tx.send(voice::VoiceCommand::Shutdown);
+    }
+    if let Some(worker) = voice_worker {
+        // A bad audio driver must not hold up quitting the capture application.
+        // On normal shutdown the worker releases its COM/microphone objects.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        if worker.is_finished() {
+            let _ = worker.join();
+        }
+    }
     bg.abort();
     ui_bg.abort();
     games.abort();
@@ -1461,6 +1677,500 @@ async fn restore_recording_settings(record: &mpsc::SyncSender<Record>, old: Conf
 #[cfg(test)]
 mod architecture_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recognized_voice_uses_existing_clip_command_and_preserves_settings() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().into(),
+        };
+        let mut current = Config::default();
+        current.voice.enabled = true;
+        current.hotkey = "Alt+F10".into();
+        current.recorder.buffer_seconds = 30;
+        current.recorder.fps = 60;
+        current.recorder.output_width = Some(1920);
+        current.recorder.output_height = Some(1080);
+        current.recorder.video_bitrate_kbps = 14000;
+        let voice_options = current.voice.clone();
+        let recorder_options = serde_json::to_value(&current.recorder)?;
+        let drive_options = serde_json::to_value(&current.drive)?;
+        let bridge = Arc::new(ui_ipc::Bridge::new(paths.clone())?);
+        {
+            let mut live = bridge.live.lock().unwrap();
+            live.recording = true;
+            live.paused = false;
+            live.seconds = 30;
+        }
+        let (atx, arx) = async_mpsc::unbounded_channel();
+        let (rtx, rrx) = mpsc::sync_channel(3);
+        let (cfg, _) = watch::channel(current);
+        let (up, _updates) = mpsc::channel();
+        let (stop, _) = watch::channel(false);
+        let supervisor = tokio::spawn(supervise(
+            paths,
+            arx,
+            atx.clone(),
+            rtx,
+            cfg,
+            up,
+            stop,
+            bridge.clone(),
+            None,
+        ));
+        atx.send(Action::VoiceClip(voice_options, Instant::now()))?;
+        let (record, remaining) =
+            tokio::task::spawn_blocking(move || (rrx.recv_timeout(Duration::from_secs(3)), rrx))
+                .await?;
+        match record? {
+            Record::Clip(cfg, _pending, _) => {
+                assert_eq!(serde_json::to_value(&cfg.recorder)?, recorder_options);
+                assert_eq!(serde_json::to_value(&cfg.drive)?, drive_options);
+                assert_eq!(cfg.hotkey, "Alt+F10");
+            }
+            _ => bail!("Voice detection did not route to the existing replay pipeline."),
+        }
+        // A closely following keyboard event cannot launch a second save.
+        atx.send(Action::Clip)?;
+        atx.send(Action::Quit)?;
+        supervisor.await?;
+        assert!(remaining.try_recv().is_err());
+        bridge.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_or_disabled_voice_detection_does_not_save_manual_hotkey_still_works(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().into(),
+        };
+        let current = Config::default();
+        let mut stale = current.voice.clone();
+        stale.enabled = true;
+        let bridge = Arc::new(ui_ipc::Bridge::new(paths.clone())?);
+        let (atx, arx) = async_mpsc::unbounded_channel();
+        let (rtx, rrx) = mpsc::sync_channel(3);
+        let (cfg, _) = watch::channel(current);
+        let (up, _updates) = mpsc::channel();
+        let (stop, _) = watch::channel(false);
+        let supervisor = tokio::spawn(supervise(
+            paths,
+            arx,
+            atx.clone(),
+            rtx,
+            cfg,
+            up,
+            stop,
+            bridge.clone(),
+            None,
+        ));
+        atx.send(Action::VoiceClip(stale, Instant::now()))?;
+        atx.send(Action::Clip)?;
+        atx.send(Action::Quit)?;
+        supervisor.await?;
+        let mut count = 0;
+        while let Ok(command) = rrx.try_recv() {
+            if let Record::Clip(cfg, _, _) = command {
+                assert!(!cfg.voice.enabled);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 1);
+        bridge.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn starting_voice_test_suppresses_in_flight_voice_without_blocking_hotkey() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().into(),
+        };
+        let mut current = Config::default();
+        current.voice.enabled = true;
+        let options = current.voice.clone();
+        let bridge = Arc::new(ui_ipc::Bridge::new(paths.clone())?);
+        {
+            let mut live = bridge.live.lock().unwrap();
+            live.recording = true;
+            live.paused = false;
+            live.seconds = current.recorder.buffer_seconds;
+        }
+        let (atx, arx) = async_mpsc::unbounded_channel();
+        let (rtx, rrx) = mpsc::sync_channel(3);
+        let (cfg, _) = watch::channel(current);
+        let (up, _updates) = mpsc::channel();
+        let (stop, _) = watch::channel(false);
+        let (vtx, vrx) = mpsc::channel();
+        let supervisor = tokio::spawn(supervise(
+            paths,
+            arx,
+            atx.clone(),
+            rtx,
+            cfg,
+            up,
+            stop,
+            bridge.clone(),
+            Some(vtx),
+        ));
+        atx.send(Action::TestVoiceClip)?;
+        atx.send(Action::VoiceClip(options, Instant::now()))?;
+        atx.send(Action::Clip)?;
+        atx.send(Action::Quit)?;
+        supervisor.await?;
+        assert!(matches!(vrx.try_recv()?, voice::VoiceCommand::Test));
+        let records: Vec<_> = rrx
+            .try_iter()
+            .filter(|r| matches!(r, Record::Clip(_, _, _)))
+            .collect();
+        assert_eq!(records.len(), 1);
+        bridge.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "synthetic local WAV fixture only; no live microphone, recordings or network"]
+    fn benchmark_voice_acoustic_fixtures() -> Result<()> {
+        use windows_sys::Win32::{
+            Foundation::FILETIME,
+            System::{
+                ProcessStatus::{
+                    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+                },
+                Threading::{GetCurrentProcess, GetProcessTimes},
+            },
+        };
+        fn cpu_seconds() -> Result<f64> {
+            let mut creation: FILETIME = unsafe { std::mem::zeroed() };
+            let mut exit: FILETIME = unsafe { std::mem::zeroed() };
+            let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
+            let mut user: FILETIME = unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                GetProcessTimes(
+                    GetCurrentProcess(),
+                    &mut creation,
+                    &mut exit,
+                    &mut kernel,
+                    &mut user,
+                )
+            };
+            anyhow::ensure!(ok != 0, "Process CPU measurement failed");
+            let ticks =
+                |x: FILETIME| (u64::from(x.dwHighDateTime) << 32) | u64::from(x.dwLowDateTime);
+            Ok((ticks(kernel) + ticks(user)) as f64 / 10_000_000.)
+        }
+        fn memory() -> Result<(usize, usize, usize)> {
+            let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+            c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+            let ok = unsafe {
+                K32GetProcessMemoryInfo(
+                    GetCurrentProcess(),
+                    (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+                    c.cb,
+                )
+            };
+            anyhow::ensure!(ok != 0, "Process memory measurement failed");
+            Ok((c.WorkingSetSize, c.PeakWorkingSetSize, c.PrivateUsage))
+        }
+        let folder = PathBuf::from(
+            env::var_os("RUSTYCLIP_TEST_VOICE_FIXTURES")
+                .context("set generated synthetic fixture folder")?,
+        );
+        let manifest = fs::read_to_string(folder.join("manifest.json"))?;
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(manifest.trim_start_matches(char::from_u32(0xfeff).unwrap()))?;
+        let mut options = config::VoiceOptions::default();
+        options.enabled = true;
+        if let Ok(value) = env::var("RUSTYCLIP_TEST_VOICE_SENSITIVITY") {
+            options.sensitivity = value.parse()?;
+        }
+        if let Ok(value) = env::var("RUSTYCLIP_TEST_VOICE_PHRASE") {
+            options.phrase = value;
+        }
+        options.validate()?;
+        let mem_before = memory()?;
+        let cpu_before = cpu_seconds()?;
+        let start = Instant::now();
+        let sapi = env::var_os("RUSTYCLIP_TEST_VOICE_SAPI").is_some();
+        let mut evaluator = if sapi {
+            None
+        } else {
+            Some(voice::FixtureEvaluator::new(&options)?)
+        };
+        let model_load_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let mut positive = 0;
+        let mut negative = 0;
+        let mut accepted_positive = 0;
+        let mut accepted_negative = 0;
+        for row in rows {
+            let name = row["file"]
+                .as_str()
+                .context("missing synthetic fixture file")?;
+            anyhow::ensure!(
+                name.ends_with(".wav")
+                    && !name.contains('/')
+                    && !name.contains(char::from(92))
+                    && !name.contains(".."),
+                "invalid fixture name"
+            );
+            let expected = row["expected"]
+                .as_bool()
+                .context("missing synthetic expected result")?;
+            let at = Instant::now();
+            let accepted = if let Some(e) = evaluator.as_mut() {
+                e.recognize(&folder.join(name))?
+            } else {
+                voice_sapi::recognize_wav_fixture(&folder.join(name), &options)?
+            };
+            if expected {
+                positive += 1;
+                accepted_positive += usize::from(accepted);
+            } else {
+                negative += 1;
+                accepted_negative += usize::from(accepted);
+            }
+            println!(
+                "fixture={name} expected={expected} accepted={accepted} wall_ms={:.1}",
+                at.elapsed().as_secs_f64() * 1000.
+            );
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        let cpu = cpu_seconds()? - cpu_before;
+        let mem_after = memory()?;
+        println!("model_load_ms={:.1} sensitivity={} positive={accepted_positive}/{positive} false_accepts={accepted_negative}/{negative} wall_s={elapsed:.3} cpu_s={cpu:.3} ws_before_mib={:.2} ws_after_mib={:.2} ws_peak_mib={:.2} private_before_mib={:.2} private_after_mib={:.2}",
+            model_load_ms,options.sensitivity,mem_before.0 as f64/1048576.,mem_after.0 as f64/1048576.,mem_after.1 as f64/1048576.,mem_before.2 as f64/1048576.,mem_after.2 as f64/1048576.);
+        anyhow::ensure!(
+            accepted_positive > 0 && positive > 0 && negative > 0,
+            "Synthetic speech benchmark did not recognize any positive command"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "explicit synthetic exact-window capture; no microphone, private desktop or Drive backend"]
+    async fn simulated_accepted_voice_event_saves_playable_replay_with_no_dashboard() -> Result<()>
+    {
+        // This is a pipeline integration test, not a physical microphone or
+        // acoustic recognition test. The synthetic accepted event enters the
+        // same supervisor as a final offline voice recognition.
+        struct SyntheticWindow(std::process::Child);
+        impl Drop for SyntheticWindow {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let fixture = PathBuf::from(
+            env::var_os("RUSTYCLIP_TEST_VOICE_FIXTURE_EXE")
+                .context("set synthetic fixture executable")?,
+        );
+        anyhow::ensure!(
+            fixture.file_name().and_then(|n| n.to_str()) == Some("RustyPerfFixture.exe"),
+            "Unexpected fixture executable"
+        );
+        let _fixture = SyntheticWindow(Command::new(fixture).spawn()?);
+        let temp = tempfile::tempdir()?;
+        let paths = Paths {
+            config: temp.path().join("config.toml"),
+            local: temp.path().into(),
+        };
+        let mut current = Config::default();
+        current.voice.enabled = true;
+        current.start_buffer_on_launch = true;
+        current.clip_saved_sound = false;
+        current.recorder.ffmpeg_path =
+            PathBuf::from(env::var_os("RIMFALL_TEST_FFMPEG").context("set ffmpeg")?);
+        current.recorder.ffprobe_path =
+            PathBuf::from(env::var_os("RIMFALL_TEST_FFPROBE").context("set ffprobe")?);
+        current.recorder.encoder = "h264_qsv".into();
+        current.recorder.capture_backend = "gdigrab".into();
+        current.recorder.capture_window_title = Some("RustyClip CPU RAM Benchmark Fixture".into());
+        current.recorder.capture_window_exe = Some("RustyPerfFixture.exe".into());
+        current.recorder.system_audio = false;
+        current.recorder.mic_device = None;
+        current.recorder.desktop_audio_device = None;
+        current.recorder.buffer_seconds = 30;
+        current.recorder.fps = 30;
+        current.recorder.output_width = Some(1280);
+        current.recorder.output_height = Some(720);
+        current.recorder.video_bitrate_kbps = 6000;
+        let ffmpeg = current.recorder.ffmpeg_path.clone();
+        let ffprobe = current.recorder.ffprobe_path.clone();
+        let voice_options = current.voice.clone();
+        let clips = paths.clips(&current);
+        let bridge = Arc::new(ui_ipc::Bridge::new(paths.clone())?);
+        let (atx, arx) = async_mpsc::unbounded_channel();
+        let (rtx, rrx) = mpsc::sync_channel(3);
+        let (cfg, _) = watch::channel(current.clone());
+        let (up, updates) = mpsc::channel();
+        let (stop, _) = watch::channel(false);
+        let (inspect, _inspection) = tokio::sync::mpsc::channel(8);
+        let rec_studio = bridge.clone();
+        let rec_paths = paths.clone();
+        let rec_up = up.clone();
+        let rec = thread::spawn(move || {
+            record_worker(rec_paths, current, rrx, rec_up, rec_studio, inspect)
+        });
+        let supervisor = tokio::spawn(supervise(
+            paths,
+            arx,
+            atx.clone(),
+            rtx,
+            cfg,
+            up,
+            stop,
+            bridge.clone(),
+            None,
+        ));
+        // No tray/dashboard is launched. Mirror its normal Update messages
+        // into the same live state used by the supervisor admission guard.
+        let result = async {
+            let deadline = Instant::now() + Duration::from_secs(85);
+            loop {
+                for update in updates.try_iter() {
+                    let mut live = bridge.live.lock().unwrap();
+                    match update {
+                        Update::Buffer {
+                            seconds, recording, ..
+                        } => {
+                            live.seconds = seconds;
+                            live.recording = recording;
+                        }
+                        Update::Paused(paused) => live.paused = paused,
+                        _ => {}
+                    }
+                }
+                if bridge
+                    .live
+                    .lock()
+                    .is_ok_and(|l| l.recording && !l.paused && l.seconds >= 30)
+                {
+                    break;
+                }
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "Synthetic exact-window buffer failed to fill"
+                );
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            // If a generated acoustic fixture was supplied, require the actual
+            // SAPI command grammar to accept its speech before forwarding the
+            // exact same production action. No live microphone is opened.
+            if let Some(wav) = env::var_os("RUSTYCLIP_TEST_VOICE_WAV") {
+                let wav = PathBuf::from(wav);
+                let options = voice_options.clone();
+                let started = Instant::now();
+                let accepted = tokio::task::spawn_blocking(move || {
+                    voice::recognize_wav_fixture(&wav, &options)
+                })
+                .await??;
+                anyhow::ensure!(
+                    accepted,
+                    "Actual offline synthetic speech was not recognized"
+                );
+                println!(
+                    "synthetic_voice_recognition_wall_ms={:.1}",
+                    started.elapsed().as_secs_f64() * 1000.
+                );
+            }
+            let t = Instant::now();
+            atx.send(Action::VoiceClip(voice_options, Instant::now()))?;
+            // Immediate manual trigger must not duplicate it.
+            atx.send(Action::Clip)?;
+            let deadline = Instant::now() + Duration::from_secs(45);
+            loop {
+                if let Ok(files) = fs::read_dir(&clips) {
+                    let media: Vec<_> = files
+                        .flatten()
+                        .map(|f| f.path())
+                        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("mp4"))
+                        .collect();
+                    if !media.is_empty() {
+                        anyhow::ensure!(media.len() == 1, "Duplicate replay files");
+                        println!(
+                            "simulated_voice_to_saved_ms={:.1} media={}",
+                            t.elapsed().as_secs_f64() * 1000.,
+                            media.len()
+                        );
+                        return Ok::<PathBuf, anyhow::Error>(media[0].clone());
+                    }
+                }
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "Accepted voice event did not produce replay"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        .await;
+        let _ = atx.send(Action::Quit);
+        let _ = supervisor.await;
+        let _ = rec.join();
+        bridge.shutdown();
+        let media = result?;
+        let probe = Command::new(ffprobe)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,codec_name,width,height,r_frame_rate:format=duration",
+                "-of",
+                "json",
+            ])
+            .arg(&media)
+            .output()?;
+        anyhow::ensure!(probe.status.success(), "Replay probe failed");
+        let metadata: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+        let duration = metadata["format"]["duration"]
+            .as_str()
+            .context("missing duration")?
+            .parse::<f64>()?;
+        anyhow::ensure!(
+            (duration - 30.).abs() < 0.3,
+            "Configured replay duration changed"
+        );
+        let streams = metadata["streams"].as_array().context("missing streams")?;
+        anyhow::ensure!(
+            streams.len() == 1
+                && streams[0]["codec_name"] == "h264"
+                && streams[0]["width"] == 1280
+                && streams[0]["height"] == 720
+                && streams[0]["r_frame_rate"] == "30/1",
+            "Replay format incorrect"
+        );
+        let decoded = Command::new(ffmpeg)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-nostdin", "-v", "error", "-xerror", "-i"])
+            .arg(&media)
+            .args(["-f", "null", "-"])
+            .output()?;
+        anyhow::ensure!(decoded.status.success(), "Full replay decode failed");
+        println!("pipeline_replay_duration={duration:.3} decode=PASS no_dashboard=true physical_mic=false");
+        Ok(())
+    }
+
+    #[test]
+    fn voice_and_keyboard_share_duplicate_gate_without_changing_manual_repeats() {
+        let start = Instant::now();
+        let mut gate = ClipTriggerGate::default();
+        assert!(gate.allows(start, false));
+        gate.admitted(start, false);
+        assert!(gate.allows(start + Duration::from_millis(200), false));
+        assert!(!gate.allows(start + Duration::from_millis(200), true));
+        assert!(gate.allows(start + Duration::from_secs(2), true));
+        gate.admitted(start + Duration::from_secs(2), true);
+        assert!(!gate.allows(start + Duration::from_millis(2200), false));
+        assert!(!gate.allows(start + Duration::from_millis(2200), true));
+        assert!(gate.allows(start + Duration::from_secs(4), false));
+    }
+
     #[test]
     fn simultaneous_clip_requests_are_rejected_until_guard_releases() {
         let gate = Arc::new(AtomicBool::new(false));
