@@ -1,6 +1,6 @@
 # Public release preparation and privacy gate
 
-The public candidate is a ZIP containing the native `RustyClip.exe`, its icon, public docs, verified third-party notice files, and checksums. Extract it and launch `RustyClip.exe` directly. It uses the current user's Windows profile. It does not carry a private portable `Data` directory, batch launcher, PATH modification, bundled FFmpeg executables, recordings, OAuth grants, debug symbols, or a developer's settings. First-run media dependency setup is native, explicit, and downloads the trusted pinned upstream archive once when requested; an internet connection is needed for that initial setup. Afterwards local recording requires no account or internet. The app is unconfigured for production Google OAuth; do not make a public-authentication claim or package a personal OAuth credential.
+The public candidate is a ZIP containing the native `RustyClip.exe`, its icon, public docs, the exact allowlisted optional Setup-VoicePack.ps1 source helper, verified third-party notice files, and checksums. Extract it and launch `RustyClip.exe` directly. It uses the current user's Windows profile. It does not carry a private portable `Data` directory, batch launcher, PATH modification, bundled FFmpeg executables, recordings, OAuth grants, debug symbols, or a developer's settings. First-run media dependency setup is native, explicit, and downloads the trusted pinned upstream archive once when requested; an internet connection is needed for that initial setup. Afterwards local recording requires no account or internet. The app is unconfigured for production Google OAuth; do not make a public-authentication claim or package a personal OAuth credential.
 
 ## Build privacy-preserving executable
 
@@ -54,6 +54,10 @@ python audit_release.py --archive RustyClip-0.9.0-Source.zip --kind source
 ```
 
 Source archives must consist only of the reviewed source/assets/docs/workflow files and exact upstream text notice bundle; no source-control metadata, build cache, IDE files, personal settings, account grants, or logs. Validate the public ZIP against the actual candidate in a clean Windows profile and obtain owner approval before any publication. A zero-pattern result reduces accidental disclosure risk but cannot prove anonymity against account metadata or all possible identity clues.
+
+## Optional voice component boundary
+
+The only additional portable voice entry is Setup-VoicePack.ps1. The source helper verifies pinned upstream artifacts and installed files; it must never ship with the downloaded VoicePack, native DLLs, model data, archives or voice fixtures. Runtime provisioning is manual and opt-in. The existing app-only distribution remains unchanged in scope.
 
 ## FFmpeg distribution boundary
 

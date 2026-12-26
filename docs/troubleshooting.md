@@ -1,6 +1,6 @@
 # Troubleshooting RustyClip
 
-The 0.11.7 local-first beta is available under GitHub pre-releases; the stable-only update checker will not show it. Check **Settings → System → Updates** for a visible stable release. Do not disable Defender/SmartScreen, bypass warning screens, install unverified tools, or erase your recording folder to troubleshoot.
+The 0.11.9 local-first prerelease is available under GitHub pre-releases; the stable-only update checker will not show it. Check **Settings → System → Updates** for a visible stable release. Do not disable Defender/SmartScreen, bypass warning screens, install unverified tools, or erase your recording folder to troubleshoot.
 
 ## RustyClip opens but cannot capture
 
@@ -8,7 +8,7 @@ The 0.11.7 local-first beta is available under GitHub pre-releases; the stable-o
 2. If the media setup prompt appears, read it and approve the one-time **Download and set up** action only if you want to install the supported FFmpeg dependency. It needs internet for the initial download; the archive is checked against a pinned checksum. Do not replace it with an unknown executable or add directories to PATH manually. Try again if the network was interrupted.
 3. Fresh profiles start paused. Check the tray/Studio state and select Resume, then wait for the full selected replay duration before clipping. Check the chosen display, resolution, encoder and replay length.
 4. Try borderless/windowed gameplay, a normal Windows account and the default **Auto** encoder. Protected-content surfaces and exclusive fullscreen can prevent capture. Intel/NVIDIA/CPU compatibility differs by PC and driver. Do not claim a hardware encoder is working merely because it was selected in settings; examine the actual recording and diagnostics.
-5. If 0.10.0 fails on FFmpeg 9.1 with an input queue-option error, use the 0.11.7 pre-release (the compatibility fix was introduced in 0.11.0); don't edit unknown command flags or download an unofficial build from a third party.
+5. If 0.10.0 fails on FFmpeg 9.1 with an input queue-option error, use the 0.11.9 pre-release (the compatibility fix was introduced in 0.11.0); don't edit unknown command flags or download an unofficial build from a third party.
 
 Advanced diagnostic commands for an already-installed trusted candidate:
 
@@ -56,3 +56,7 @@ Use [GitHub Issues](https://github.com/ChoiceLoopLabs/RustyClip/issues) for non-
 An older Drive record or damaged metadata may share a local filename without a matching source identity. RustyClip preserves both records and does not claim the local file is backed up. Local playback and file location remain available. Check the original file and verified cloud copy, and use a unique local filename before scheduling a new upload; do not delete either copy merely to clear the warning. Previous-account upload checkpoints are retained and cannot silently move to a new grant or destination.
 
 If an explicitly selected DirectShow device is unavailable or ambiguous, reconnect it or select the correct available endpoint in Settings. A pause error means recording may still be active until Windows confirms stop; wait for confirmation before opening sensitive windows or account setup.
+
+## Voice clipping unavailable
+
+Verify you have the 0.11.9 prerelease and have manually run Setup-VoicePack.ps1 beside RustyClip.exe. The app does not download the optional pack automatically. The helper refuses to overwrite an existing pack; preserve it for troubleshooting and do not bypass security policies. Review Windows microphone access and select the intended active microphone. Test detection before enabling hands-free capture.

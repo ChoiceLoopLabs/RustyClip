@@ -207,12 +207,13 @@ def main() -> None:
             dest.parent.mkdir(parents=True,exist_ok=True)
             dest.write_bytes(source.read_bytes()); expected.add(name)
         add(exe,"RustyClip.exe"); add(root/"assets"/"rimfall_clip.ico","RustyClip.ico")
-        for name in sorted(ROOT_DOCS|DOCS): add(root/PurePosixPath(name),name)
+        for name in sorted(ROOT_DOCS|DOCS|{"Setup-VoicePack.ps1"}): add(root/PurePosixPath(name),name)
         expected.update(collect_notices(root,meta,package/"Third-party notices",Path(os.environ.get("CARGO_HOME",str(Path.home()/".cargo")))))
         (package/"START HERE.txt").write_text(
             "Extract all files to a local SSD, then double-click RustyClip.exe. No installation or PATH changes are required.\n"
             "On a clean PC RustyClip offers a one-time, explicitly confirmed download of compatible FFmpeg tools from their upstream provider. Internet is required for this first setup; no separate manual FFmpeg install should be needed. After verified setup, local recording needs no account or internet.\n"
             "Before enabling capture, review the recording settings. Google Drive is optional and disabled by default; this candidate has no production Google sign-in configured. No user OAuth grants or recordings are included. Your account data and recordings stay in your Windows profile, not in this extracted distribution.\n"
+            "Optional voice clipping is disabled by default. Run Setup-VoicePack.ps1 explicitly beside RustyClip.exe to acquire and verify upstream voice components, then enable and test voice clipping in Settings. No VoicePack binaries are included.\n"
             "Retain bundled third-party notices. Verify the SHA256 checksum against the independently published checksum. An unsigned executable may trigger Windows SmartScreen; do not disable security protections or bypass a warning just to run it.\n",encoding="utf-8")
         expected.add("START HERE.txt")
         manifest=[f"{digest_file(package/PurePosixPath(name))}  {name}" for name in sorted(expected)]

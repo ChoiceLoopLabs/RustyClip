@@ -32,6 +32,13 @@ class ReleaseAuditTests(unittest.TestCase):
         self.assertFalse(allowed_source("docs/game-mappings.json"))
         self.assertTrue(notice_name("fonts/emoji-icon-font-mit-license.txt"))
 
+    def test_only_exact_voice_setup_helper_is_allowed(self):
+        self.assertTrue(allowed_public("Setup-VoicePack.ps1"))
+        self.assertTrue(allowed_source("Setup-VoicePack.ps1"))
+        for name in ("Other.ps1", "bin/Setup-VoicePack.ps1", "VoicePack/bin/libvosk.dll", "VoicePack/model/am/final.mdl", "fixture.wav", "Third-party notices/voice-1.0/LICENSE.ps1"):
+            self.assertFalse(allowed_public(name))
+            self.assertFalse(allowed_source(name))
+
     def test_source_zip_checksum_and_private_archive(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/"source.zip"

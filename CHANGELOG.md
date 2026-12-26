@@ -1,11 +1,13 @@
 # Changelog
 
-## 0.11.9 - Voice clipping development candidate (unpublished)
+## 0.11.9 - Offline voice clipping and Drive previews (prerelease)
 
 - Opt-in hands-free replay activation using a separately provisioned and verified offline Vosk model, native Windows microphone capture, fast grammar prefilter and unrestricted exact-command verification. Built-in and optional custom phrases; no cloud speech recognition.
 - Dedicated Voice Clipping settings for microphone, sensitivity, activity, command testing and shared save sound. Voice recognition is independent of audio included in clips.
 - Existing replay pipeline, clip duration, capture preferences, upload policy and hotkeys are reused; stale, unready and overlapping voice triggers are rejected.
-- Real microphone, fullscreen gameplay, prolonged background noise, broad device/language support and live Google Drive still require owner-assisted verification before release.
+- Includes the 0.11.8 local thumbnail and authenticated Drive preview improvements below. Public Google sign-in remains unconfigured.
+- Optional Setup-VoicePack.ps1 provisions checksum-pinned upstream artifacts beside the executable only when explicitly run; no VoicePack binaries are redistributed.
+- Verification: 247 regular Rust tests and 14 selected opt-in tests passed; synthetic voice detection accepted 25/26 command fixtures and rejected all 58 negative fixtures. Simulated background processing averaged 0.55% CPU in the tested setup. Physical microphone, fullscreen gameplay, real-world background noise, broad hardware/accent/language support and live Google Drive were not tested.
 
 ## 0.11.8 - Drive preview development candidate (unpublished)
 

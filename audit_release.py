@@ -18,8 +18,8 @@ import zipfile
 
 ROOT_DOCS = frozenset({"README.md", "LICENSE", "THIRD_PARTY.md", "SECURITY.md", "CONTRIBUTING.md", "OAUTH.md", "PRIVACY.md", "CHANGELOG.md"})
 DOCS = frozenset({"docs/index.html", "docs/privacy.html", "docs/style.css", "docs/game-detection.md", "docs/feature-limitations.md", "docs/drive-privacy.md", "docs/release-packaging.md", "docs/media-setup.md", "docs/game-detection-mvp.md", "docs/troubleshooting.md", "docs/detected-game-target.md"})
-PUBLIC_FILES = ROOT_DOCS | DOCS | {"RustyClip.exe", "RustyClip.ico", "START HERE.txt", "SHA256.txt", "Third-party notices/inventory.tsv", "Third-party notices/PROVENANCE.json"}
-SOURCE_ROOT = ROOT_DOCS | {"Cargo.toml", "Cargo.lock", "build.rs", "config.example.toml", "DESIGN.md", "PRODUCT.md", ".gitignore", ".gitattributes", "package_public_release.py", "package_verified_release.py", "audit_release.py", "test_release_audit.py", "test_release_packaging.py", "SHA256.txt"}
+PUBLIC_FILES = ROOT_DOCS | DOCS | {"Setup-VoicePack.ps1", "RustyClip.exe", "RustyClip.ico", "START HERE.txt", "SHA256.txt", "Third-party notices/inventory.tsv", "Third-party notices/PROVENANCE.json"}
+SOURCE_ROOT = ROOT_DOCS | {"Setup-VoicePack.ps1", "Cargo.toml", "Cargo.lock", "build.rs", "config.example.toml", "DESIGN.md", "PRODUCT.md", ".gitignore", ".gitattributes", "package_public_release.py", "package_verified_release.py", "audit_release.py", "test_release_audit.py", "test_release_packaging.py", "SHA256.txt"}
 SOURCE_ASSETS = frozenset({"assets/build_icon.py", "assets/google_signin_light_pill_4x.png", "assets/icon-preview.png", "assets/rimfall_clip.ico", "assets/rimfall_clip.png", "assets/rimfall_clip.rc", "assets/rimfall_clip.res", "assets/tray.rgba"})
 SOURCE_WORKFLOW = frozenset({".github/workflows/windows-release.yml"})
 MAX_ENTRY = 64 * 1024 * 1024  # No large executables/media belonged in this public package.
@@ -76,7 +76,7 @@ def notice_name(name: str) -> bool:
         return True
     if not re.search(r"(^|[-_. ])(?:licen[cs]e|copying|notice|copyright|unlicense|ofl|ufl)(?:$|[-_. ])", base):
         return False
-    return not base.endswith((".rs", ".exe", ".dll", ".ttf", ".zip", ".tar", ".gz", ".7z", ".png", ".pdb", ".key"))
+    return not base.endswith((".rs", ".exe", ".dll", ".ttf", ".zip", ".tar", ".gz", ".7z", ".png", ".pdb", ".key", ".ps1"))
 
 
 def allowed_public(name: str) -> bool:

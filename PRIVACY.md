@@ -1,6 +1,6 @@
 # RustyClip privacy notice
 
-**RustyClip is local-first.** No account is needed to record clips. This notice describes the desktop application, including optional network features. The 0.11.7 local-first beta is a pre-release. Public Google Drive sign-in is not enabled. The project is distributed by ChoiceLoopLabs; public support information is listed on the project's [privacy page](docs/privacy.html).
+**RustyClip is local-first.** No account is needed to record clips. This notice describes the desktop application, including optional network features. The 0.11.9 local-first beta is a prerelease. Public Google Drive sign-in is not enabled. The project is distributed by ChoiceLoopLabs; public support information is listed on the project's [privacy page](docs/privacy.html).
 
 ## What recording means
 
@@ -21,6 +21,8 @@ Voice clipping is disabled by default. When you explicitly enable it, RustyClip 
 Settings normally live in the current Windows user's AppData profile (`RimfallClip` compatibility folder). Portable development profiles may use an explicit local override. Authorization and dashboard IPC use private OS-known per-user storage. The normal public package does not include personal profiles, recordings, saved Google tokens, cached artwork, or logs. Other people with access to your Windows session or local recording folder may be able to access local files. Recordings are not encrypted by default; use your operating system's appropriate storage/access protections if sensitive.
 
 ## Network requests and optional services
+
+**Voice component setup.** The optional Setup-VoicePack.ps1 helper contacts the official PyPI artifact host and Vosk model host only when you explicitly run it to download the pinned archives. Providers may see your IP address and ordinary request details. The helper also accepts matching local archives. Neither recognition audio nor transcripts are sent; the downloaded component is independently verified and runs offline.
 
 **Media engine setup.** On a clean PC RustyClip offers a one-time, explicitly confirmed download of a pinned FFmpeg vendor archive directly from the trusted upstream provider. It verifies the configured checksum before using the tools. The provider may see your IP address and normal connection/request details. This is not a RustyClip telemetry upload. After successful setup, local recording does not require the internet.
 
